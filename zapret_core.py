@@ -63,7 +63,8 @@ BIN = os.path.join(BASE, "bin") + os.sep
 LISTS = os.path.join(BASE, "lists") + os.sep
 UTILS = os.path.join(BASE, "utils")
 LOGS = os.path.join(BASE, "logs")
-WINWS = os.path.join(BIN, "winws.exe")
+WINWS = os.path.join(BIN, "winws2.exe")
+LEGACY_WINWS = os.path.join(BIN, "winws.exe")
 
 GAME_FLAG = os.path.join(UTILS, "game_filter.enabled")
 UPDATE_FLAG = os.path.join(UTILS, "check_updates.enabled")
@@ -101,7 +102,7 @@ TELEGRAM_IP_RANGES = [
 ]
 
 # --- версия приложения и источник обновлений (GitHub) ---
-APP_VERSION = "2.46.0"
+APP_VERSION = "2.47.0"
 GITHUB_OWNER = "Enzowax"
 GITHUB_REPO = "Zapret-GUI"
 GITHUB_API_LATEST = (f"https://api.github.com/repos/{GITHUB_OWNER}/"
@@ -148,10 +149,10 @@ TG_DEFAULT_HOST = "127.0.0.1"
 TG_DEFAULT_PORT = 1443
 
 # подпапки и файлы, которые разворачиваются из .exe рядом с ним при первом запуске
-RUNTIME_SUBDIRS = ("bin", "lists", "utils")
+RUNTIME_SUBDIRS = ("bin", "lua", "lists", "utils")
 RUNTIME_ROOT_FILES = ("presets.json",)
 # файлы, чья целостность критична (проверяются по SHA-256)
-INTEGRITY_SUBDIRS = ("bin",)
+INTEGRITY_SUBDIRS = ("bin", "lua")
 # апстрим-дефолты (списки/утилиты), которые ДОСЫЛАЮТСЯ при обновлении сборки:
 # при смене версии один раз перезаписываются свежими из .exe. Пользовательские
 # *-user.txt и управляемый через тумблер ipset-all.txt здесь НЕ перечислены —
@@ -344,7 +345,7 @@ def list_strategies():
             continue
         try:
             with open(os.path.join(BASE, name), encoding="utf-8", errors="replace") as f:
-                if "winws.exe" not in f.read().lower():
+                if not re.search(r'winws2?\.exe', f.read(), re.I):
                     continue
         except Exception:
             continue
@@ -358,7 +359,7 @@ def extract_winws_argstring(bat_path):
         raw = f.read().splitlines()
     start_i = None
     for i, ln in enumerate(raw):
-        if "winws.exe" in ln.lower():
+        if re.search(r'winws2?\.exe', ln, re.I):
             start_i = i
             break
     if start_i is None:
@@ -367,6 +368,9 @@ def extract_winws_argstring(bat_path):
     i = start_i
     while i < len(raw):
         ln = raw[i].rstrip()
+        if not ln:
+            i += 1
+            continue
         cont = ln.endswith("^")
         if cont:
             ln = ln[:-1]
@@ -375,14 +379,19 @@ def extract_winws_argstring(bat_path):
             break
         i += 1
     full = " ".join(parts)
-    idx = full.lower().find("winws.exe")
-    after = full[idx + len("winws.exe"):].lstrip()
+    after = full[re.search(r'winws2?\.exe', full, re.I).end():].lstrip()
     if after.startswith('"'):
         after = after[1:]
     return after.strip()
 
 
 GAME_DEFAULT_RANGE = "1024-65535"
+YOUTUBE_WS = {
+    "disabled": "",
+    "ws-disorder": "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+    "ws-disorder2": "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+    "ws-fake": "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+}
 
 
 def game_filter_values(mode, tcp_range=GAME_DEFAULT_RANGE, udp_range=GAME_DEFAULT_RANGE):
@@ -396,6 +405,18 @@ def game_filter_values(mode, tcp_range=GAME_DEFAULT_RANGE, udp_range=GAME_DEFAUL
 
 def substitute(argstr, gf_tcp, gf_udp):
     s = argstr
+    if "%YoutubeWS" in s:
+        mode = load_config().get("youtube_ws", "ws-disorder")
+        actions = YOUTUBE_WS.get(mode, YOUTUBE_WS["ws-disorder"])
+        opts = ('--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"%LUA%wssize-compensate.lua" '
+                '--lua-init=@"%LUA%wssize-retry.lua"')
+        if mode == "ws-fake":
+            opts += " --blob=gz:0x00000000"
+        profile = ("--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com "
+                   "--payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate "
+                   "--in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello " + actions + " --new")
+        s = s.replace("%YoutubeWSOptions%", opts if actions else "").replace("%YoutubeWSProfile%", profile if actions else "")
+    s = s.replace("%LUA%", os.path.join(BASE, "lua") + os.sep)
     s = s.replace("%BIN%", BIN).replace("%LISTS%", LISTS)
     s = s.replace("%GameFilterTCP%", gf_tcp).replace("%GameFilterUDP%", gf_udp)
     s = s.replace("%GameFilter%", gf_tcp)
@@ -434,7 +455,7 @@ def build_args_str(argstr, mode, ranges=None):
     exclude = "--hostlist-exclude=" + os.path.join(LISTS, "list-exclude-user.txt")
     for block in blocks:
         if any(x.startswith(("--hostlist=", "--hostlist-auto=")) for x in block):
-            if exclude not in block:
+            if exclude not in block and "--import=h" not in block:
                 block.append(exclude)
     return [arg for i, block in enumerate(blocks) for arg in ((["--new"] if i else []) + block)]
 
@@ -449,7 +470,7 @@ def strategy_signature(argstr):
     Похожие по сигнатуре стратегии чаще работают/ломаются вместе при смене DPI."""
     s = (argstr or "").lower()
     feats = set()
-    for m in re.findall(r"--dpi-desync=([a-z0-9,]+)", s):
+    for m in re.findall(r"--(?:dpi|lua)-desync=([a-z0-9_,]+)", s):
         for part in m.split(","):
             if part:
                 feats.add("d:" + part)
@@ -475,7 +496,7 @@ def preset_tags(preset):
         tags.append("UDP")
     if "quic" in args:
         tags.append("QUIC")
-    if "--dpi-desync" in args:
+    if "--dpi-desync" in args or "--lua-desync" in args:
         tags.append("desync")
     if "(exp)" in name.lower():
         tags.append("экспериментальный")
@@ -552,7 +573,7 @@ def _presets_from_bats():
             "id": _preset_id(base), "name": base, "source_bat": fname,
             "description": "",
             "label": "recommended" if fname == "general.bat" else None,
-            "engine": "winws1", "args": argstr,
+            "engine": "winws2" if "--lua-init" in argstr else "winws1", "args": argstr,
         })
     presets.sort(key=lambda p: (p["name"] != "general", natural_key(p["name"])))
     return presets
@@ -837,7 +858,7 @@ def _validate_config(cfg):
         expected = current.get(key)
         if expected is not None and type(value) is not type(expected):
             raise ValueError(f"Неверный тип настройки: {key}")
-    for key in ("strategy", "appearance", "ui_mode", "tg_secret", "doh_provider"):
+    for key in ("strategy", "appearance", "ui_mode", "tg_secret", "doh_provider", "youtube_ws"):
         if key in cfg and not isinstance(cfg[key], str):
             raise ValueError(f"Неверный тип настройки: {key}")
     for key in ("auto_fast", "auto_recovery", "auto_research_on_fail", "autostart_bypass",
@@ -848,7 +869,7 @@ def _validate_config(cfg):
     for key in ("accent_name", "last_working_strategy", "defaults_version", "resume_after_update"):
         if key in cfg and not isinstance(cfg[key], str):
             raise ValueError(f"Неверный тип настройки: {key}")
-    for key, choices in (("appearance", ("light", "dark", "system")),
+    for key, choices in (("youtube_ws", YOUTUBE_WS), ("appearance", ("light", "dark", "system")),
                          ("ui_mode", ("simple", "advanced"))):
         if key in cfg and cfg[key] not in choices:
             raise ValueError(f"Неизвестное значение настройки: {key}")
@@ -875,7 +896,15 @@ def import_settings(path):
                 _validate_config(data["config"])
                 files[CONFIG_FILE] = json.dumps(data["config"], ensure_ascii=False, indent=2).encode("utf-8")
             if "presets" in data:
-                validate_presets(data["presets"])
+                rows = validate_presets(data["presets"])
+                # Imported v2 arguments can contain executable Lua. Accept the
+                # bundled strategies, including a user's renamed copy of one.
+                with open(os.path.join(_meipass() or os.path.dirname(__file__), "upstream-versions.json"), encoding="utf-8") as src:
+                    trusted = set(json.load(src)["zapret"]["preset_sha256"])
+                for row in rows:
+                    raw = row["args"]
+                    if engine_for_args(build_args_str(raw, "off")) == WINWS and hashlib.sha256(raw.encode()).hexdigest() not in trusted:
+                        raise ValueError("Импорт zapret2 поддерживает только стратегии из поставки приложения")
                 files[PRESETS_JSON] = json.dumps(data["presets"], ensure_ascii=False, indent=2).encode("utf-8")
             if not files:
                 return False, "в файле нет настроек/пресетов"
@@ -890,8 +919,8 @@ def import_settings(path):
 # --------------------------------------------------------------------------- #
 def winws_running():
     try:
-        out = run_hidden(["tasklist", "/FI", "IMAGENAME eq winws.exe"]).stdout
-        return "winws.exe" in out.lower()
+        out = run_hidden(["tasklist", "/FI", "IMAGENAME eq winws*", "/FO", "CSV", "/NH"]).stdout
+        return bool(re.search(r'^"winws2?\.exe",', out, re.I | re.M))
     except Exception:
         return False
 
@@ -982,11 +1011,12 @@ def stop_all_winws():
     не ограничивается дочерним процессом текущего GUI. После taskkill ожидаем
     исчезновения процесса из списка, чтобы не сообщать об успехе раньше времени.
     """
-    result = run_hidden(["taskkill", "/IM", "winws.exe", "/F"])
+    if not winws_running():
+        return "Процессы winws.exe и winws2.exe не найдены."
+    result = run_hidden(["taskkill", "/IM", "winws.exe", "/IM", "winws2.exe", "/F"])
     for _ in range(20):
         if not winws_running():
-            return ("Все процессы winws.exe принудительно остановлены."
-                    if result.returncode == 0 else "Процессы winws.exe не найдены.")
+            return "Все процессы winws.exe и winws2.exe остановлены."
         time.sleep(0.25)
     detail = (result.stderr or result.stdout or "Процессы winws.exe продолжают работать.").strip()
     raise RuntimeError(detail)
@@ -997,9 +1027,14 @@ def kill_winws_only():
     return stop_all_winws()
 
 
+def engine_for_args(args):
+    # Older custom presets use the first-generation filter and desync syntax.
+    return WINWS if any(a.startswith(("--wf-tcp-out=", "--wf-udp-out=", "--lua-")) for a in args) else LEGACY_WINWS
+
+
 def start_winws_silent(args):
     return subprocess.Popen(
-        [WINWS] + args, cwd=BIN,
+        [engine_for_args(args)] + args, cwd=BIN,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         startupinfo=_startupinfo(), creationflags=CREATE_NO_WINDOW,
     )
@@ -1007,7 +1042,7 @@ def start_winws_silent(args):
 
 def start_winws_logged(args):
     return subprocess.Popen(
-        [WINWS] + args, cwd=BIN,
+        [engine_for_args(args)] + args, cwd=BIN,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace",
         startupinfo=_startupinfo(), creationflags=CREATE_NO_WINDOW, bufsize=1,
@@ -1047,7 +1082,7 @@ def install_service(display_name, argstr, mode, cancelled=lambda: False):
             return False, str(exc)
     enable_tcp_timestamps()
 
-    binpath = subprocess.list2cmdline([WINWS] + args)
+    binpath = subprocess.list2cmdline([engine_for_args(args)] + args)
     if cancelled():
         return False, "Установка отменена"
     res = run_hidden(["sc", "config" if service_installed() else "create", SERVICE_NAME, "binPath=", binpath,

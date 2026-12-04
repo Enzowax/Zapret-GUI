@@ -3,3 +3,5 @@ bin/* -text
 bin/LICENSE.txt -whitespace
 lists/*.txt -text whitespace=cr-at-eol
 tgproxy/*.py -text
+lua/*.lua -text whitespace=cr-at-eol,-blank-at-eol,-space-before-tab,-blank-at-eof
+utils/*.ps1 whitespace=cr-at-eol

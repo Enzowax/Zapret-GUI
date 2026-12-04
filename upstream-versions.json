@@ -1,7 +1,34 @@
 {
   "zapret": {
     "repository": "Flowseal/zapret-discord-youtube",
-    "tag": "1.10.4"
+    "tag": "2.0.0",
+    "legacy_engine": "Flowseal 1.10.4 (bin/winws.exe)",
+    "preset_sha256": [
+      "7571ba33ff9467cd5e74fefe3c6d68caab49a82e6c75db5060b3b61d8ba15789",
+      "fec6fa29fab60f1fdc838659b9019016aced804e06dbd5746186663aee40cff9",
+      "5f372851921ca6a2b8e436ec7e06fbf58a49f4874da39d23609e730c34c29cc9",
+      "361b3653e3a45e661a217b892e3f5c2a31103a2f62d2b792801e108e6eb59e17",
+      "5c7e096d2e391c619be5443e95a9743a666a70b5dc7281ff527ef6cb88a7cdc4",
+      "2414061d92767cd33976b073bead05259e6368aad3f995b7ad7be03fd1ac399c",
+      "17c600d664d89bf134fb5dbcfdfd2b1184a131c3d9d32e53f0d1b7eaa26d27e5",
+      "9d91a44cc74cdd2410bd208ff6d34b1866d86fde8c04f8e276d855547582e700",
+      "a9691e8d4f0a466f7bd4823e9c4441e3a5a4c8e5732bd9b7643c3a84c1995788",
+      "6dd12b3312f47430f15c084b77db7f817c331f4f84a5a5c03f4b6f9760bda870",
+      "3d6374ff8acb8efc619328135c4e17011d42d4b5fe3a5d5c81527b5f9b24c9c4",
+      "7d17d5b807e217f8c334aa2174422572236fc83be56b41e93615a9070b0211fd",
+      "e7a30fcb1cb13b9ccf4a772fcf46df5311fdded9d67a97c8558e065f2bca70e4",
+      "69043d96bcbbff61f6e4d8b1b5a0a2019169bed3db47920a294420815521dbbf",
+      "a4e6b1d7f69b3feb8b9946d607aae26073a78f78a494544643ba3f40557de408",
+      "dfd782c81069bcc28dd4f59fa81422d0c4b4f48de57f036590e83ba2ad3ff119",
+      "52073b42c6f69be152b20480634377db9aa9eba19ba0dc4887f5924ee83d0352",
+      "a297bcd313a8175826430a4064a1b8da390f9884fb8ef63632d689cc32fa85d4",
+      "f5f2909cd93a5458b079b150b8a454202fdfa291f2e4862f3a43a11d51d778ea",
+      "f9d673554dd64655d1bc2909a2c54af1ccebd69730874ee29fdbdad2ff9c4426",
+      "5519177949f6d20f7af63daa508035c14f39a23658e96f034bd3cba79a68f26e",
+      "fbf1c0c3ba9562b43dcf99124f55f15ebc2b4b15d6561d1fca5c698dc152e54c",
+      "557bb510551a0adf7774a634e4b3f0c4a15a4192f91bfc403d584449d339ab04",
+      "dca2519dd26d8a4ff3f321c267bfa5dbcee468cbeca7f82eaccfa2a5312fb5ba"
+    ]
   },
   "tgproxy": {
     "repository": "Flowseal/tg-ws-proxy",
@@ -31,12 +58,12 @@
     "bin/tls_clienthello_sochi_park.bin": "ad552922acfe029521da884ea29f4bb28bb6bdcee9b1a70b46adbfd266c11d4d",
     "bin/tls_clienthello_www_google_com.bin": "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c",
     "bin/tls_clienthello_www_sferum_ru.bin": "e6dd8d724eecc6a7340bf64e2ebec81c60bc4e078c6f702b4b6ba9bf184180ad",
-    "bin/WinDivert.dll": "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2",
+    "bin/WinDivert.dll": "16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0",
     "bin/WinDivert64.sys": "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2",
     "bin/winws.exe": "affb4f69d2ea302a7abccd5325d81826e140ddae014f1e070bc4a6c0dd555188",
-    "lists/ipset-exclude.txt": "96c03954012765ce4ab03b9c30f29ab1ca1b698c6752224d03828e6d182eb0fc",
-    "lists/list-exclude.txt": "e2de8403e1d2bd8ebd9de6b2cbfaab488d710681cbdcde2b219e71bc4490a56d",
-    "lists/list-general.txt": "9ff3ae9e4bf0edbcf8fecb1bba7aac951aace2036cdb732ec3ef65dfc6db443b",
+    "lists/ipset-exclude.txt": "1d2c30e0c5f6683b050cf3ada6bac5e637a20c875081d9eff718a3c04a570a63",
+    "lists/list-exclude.txt": "f08ca11b61e1b2acb379242aff955c5ec56de7bb64940e17dd877253157bcf39",
+    "lists/list-general.txt": "1ffe3da68a9f4269f1201112775a7334dd756eda9bfbfdda8bb24de6b4fffd4e",
     "lists/list-google.txt": "4104b8f5119f76a3642e3176987bbcf817d98daa4899a7ecf9ee2c254958e33b",
     "tgproxy/__init__.py": "da1063b20d253621190f6b8270f031330d3bc3d2f3f3a72f087de3ed9d24b644",
     "tgproxy/_aes.py": "5b07f23c1d65140fb933e2c31d42817012d2ff4b60664f69146fe2554d54d528",
@@ -62,6 +89,18 @@
     "bin/tls_clienthello_teamspeak_com.bin": "1336b7529c050a9c5a4728368430686311c448d4b3ba61bfc8d1e10a15de438a",
     "tgproxy/cf_websocket.py": "792afb55861f89303bd8af97108030aaae760c476516306581135334e43279aa",
     "tgproxy/event_loop.py": "3b40bf3ad1575ba827fc7d188794d01fd07c58519294d93bd0a7fbcbbd501ee5",
-    "tgproxy/logging_setup.py": "f1441d564b8a65daf26388691d0f57e3647ba6d9591d5b2084872f1c3c9f2591"
+    "tgproxy/logging_setup.py": "f1441d564b8a65daf26388691d0f57e3647ba6d9591d5b2084872f1c3c9f2591",
+    "lua/blobs.lua": "7442f8f32d4d72ef6b24b754f02c9dbba2e40b0c609865350178a21ac984b18e",
+    "lua/quic-upgrade.lua": "3442b4a6a2cf17231750ea679a46f3f555a664f53b8fbf7d1b4cfb9b6d23c6b1",
+    "lua/wssize-compensate.lua": "c35f447284eca0c3f17ac8520e004ef88230a74be3863e5dd6ece2d9a8e7b02a",
+    "lua/wssize-retry.lua": "e4b9c19ce54f1ff5a6e8cd775147fc6e43d8bfeb6f1865210ee67a264a67608e",
+    "lua/zapret-antidpi.lua": "e4e07321921e8f28d2e93844d51674eddff19901d04f8f659ae06d589edd7ce7",
+    "lua/zapret-lib.lua": "030c92f6b42d98348c4f7d2ffa1a27af6743baa0bb38fa45cc0a08d6b02ea150",
+    "bin/quic_initial_www_google_com_2.bin": "0a396c1cc4114927e543a708cb674cffcf8d88147df5f4871fd7d83d4a3fc1cd",
+    "bin/quic_initial_www_google_com_3.bin": "790ebc8b60f2cf0c84ba6ed3c8ab2573353e4771fb44cb43185b7ef9ba372ce8",
+    "bin/tls_clienthello_www_google_com_2.bin": "b307219d4729ca5b2a7de8b905fb896356b29d86163dd6eef06a4c0ea269cf55",
+    "bin/tls_clienthello_www_google_com_3.bin": "05e92aa4d8648b0a9ed29cbab02cb9ac495cb84c07b321715207c13c80489cbc",
+    "bin/winws2.exe": "9f25492575ff7c3f9e0d6211daac85704c309a0ca695423f0276d9ebde3156aa",
+    "lists/ipset-all.txt": "63823a2023139b764f93338ffba5836ad92c8c4f5b114205912d710d09a592ab"
   }
 }

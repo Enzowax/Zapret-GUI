@@ -82,7 +82,7 @@ def test_ipset_network_failure_and_success(tmp_path, monkeypatch):
 
 def test_service_uses_argument_list_and_checks_start(monkeypatch):
     calls = []
-    monkeypatch.setattr(zc, "WINWS", 'C:\\A & B\\winws.exe')
+    monkeypatch.setattr(zc, "LEGACY_WINWS", 'C:\\A & B\\winws.exe')
     monkeypatch.setattr(zc, "kill_winws_only", lambda: None)
     monkeypatch.setattr(zc, "enable_tcp_timestamps", lambda: None)
     monkeypatch.setattr(zc, "service_running", lambda: True)
@@ -95,7 +95,7 @@ def test_service_uses_argument_list_and_checks_start(monkeypatch):
     monkeypatch.setattr(zc, "run_hidden", run)
     assert zc.install_service("general", '--hostlist="C:\\a & b\\list.txt"', "off")[0]
     create = next(c for c in calls if c[:2] == ["sc", "create"])
-    assert create[4] == subprocess.list2cmdline([zc.WINWS] + zc.build_args_str('--hostlist="C:\\a & b\\list.txt"', 'off'))
+    assert create[4] == subprocess.list2cmdline([zc.LEGACY_WINWS] + zc.build_args_str('--hostlist="C:\\a & b\\list.txt"', 'off'))
     assert not any(call[:2] == ["taskkill", "/IM"] for call in calls)
     monkeypatch.setattr(zc, "service_running", lambda: False)
     assert zc.install_service("general", "--new", "off")[0] is False
@@ -137,10 +137,11 @@ def test_stop_all_winws_terminates_every_matching_process(monkeypatch):
     calls = []
     monkeypatch.setattr(zc, "run_hidden", lambda cmd: calls.append(cmd) or SimpleNamespace(
         returncode=0, stdout="", stderr=""))
-    monkeypatch.setattr(zc, "winws_running", lambda: False)
+    states = iter((True, False))
+    monkeypatch.setattr(zc, "winws_running", lambda: next(states))
 
-    assert zc.stop_all_winws() == "Все процессы winws.exe принудительно остановлены."
-    assert calls == [["taskkill", "/IM", "winws.exe", "/F"]]
+    assert zc.stop_all_winws() == "Все процессы winws.exe и winws2.exe остановлены."
+    assert calls == [["taskkill", "/IM", "winws.exe", "/IM", "winws2.exe", "/F"]]
 
 
 def test_stop_all_winws_reports_absence_after_taskkill(monkeypatch):
@@ -149,8 +150,8 @@ def test_stop_all_winws_reports_absence_after_taskkill(monkeypatch):
         returncode=128, stdout="not found", stderr=""))
     monkeypatch.setattr(zc, "winws_running", lambda: False)
 
-    assert zc.stop_all_winws() == "Процессы winws.exe не найдены."
-    assert calls == [["taskkill", "/IM", "winws.exe", "/F"]]
+    assert zc.stop_all_winws() == "Процессы winws.exe и winws2.exe не найдены."
+    assert calls == []
 
 
 def test_apply_fix_routes_global_winws_stop(monkeypatch):
@@ -200,9 +201,38 @@ def test_upstream_files_match_recorded_hashes_and_presets_resolve():
             for arg in zc.build_args_str(preset["args"], mode):
                 assert "%" not in arg, (preset["name"], arg)
                 if "=" in arg:
-                    value = arg.split("=", 1)[1]
+                    value = arg.split("=", 1)[1].removeprefix("@")
                     if str(ROOT) in value:
                         assert Path(value).is_file(), (preset["name"], arg)
+
+
+def test_v2_presets_use_bundled_lua_and_legacy_args_keep_their_engine(monkeypatch):
+    rows = zc.load_presets()
+    assert len(rows) == 24 and all(row["engine"] == "winws2" for row in rows)
+    for mode in zc.YOUTUBE_WS:
+        monkeypatch.setattr(zc, "load_config", lambda: {"youtube_ws": mode})
+        args = zc.build_args_str(rows[0]["args"], "off")
+        assert zc.engine_for_args(args) == zc.WINWS
+        assert ("--name=GooglevideoWS" in args) == (mode != "disabled")
+        assert ("--blob=gz:0x00000000" in args) == (mode == "ws-fake")
+        for arg in args:
+            if arg.startswith("--lua-init=@"):
+                assert Path(arg.removeprefix("--lua-init=@")).is_file()
+    assert zc.engine_for_args(["--wf-tcp=443", "--dpi-desync=fake"]) == zc.LEGACY_WINWS
+
+
+def test_v2_import_only_accepts_bundled_arguments(config, tmp_path, monkeypatch):
+    dest = tmp_path / "installed.json"
+    monkeypatch.setattr(zc, "PRESETS_JSON", str(dest))
+    data = json.loads((ROOT / "presets.json").read_bytes())
+    source = tmp_path / "import.json"
+    source.write_text(json.dumps({"presets": data}), encoding="utf-8")
+    assert zc.import_settings(source)[0]
+    saved = dest.read_bytes()
+    data["presets"][0]["args"] += " --name=unexpected"
+    source.write_text(json.dumps({"presets": data}), encoding="utf-8")
+    assert not zc.import_settings(source)[0]
+    assert dest.read_bytes() == saved
 
 
 def test_upgrade_refreshes_presets_and_preserves_custom_data(config, tmp_path, monkeypatch):

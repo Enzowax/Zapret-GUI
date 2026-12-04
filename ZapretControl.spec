@@ -20,7 +20,7 @@ if ROOT not in sys.path:
 
 datas = []
 
-for folder in ("bin", "lists"):
+for folder in ("bin", "lists", "lua"):
     base = os.path.join(ROOT, folder)
     for f in glob.glob(os.path.join(base, "**", "*"), recursive=True):
         if os.path.isfile(f):
@@ -29,7 +29,7 @@ for folder in ("bin", "lists"):
 for name in ("LICENSE", "upstream-versions.json"):
     datas.append((os.path.join(ROOT, name), "."))
 datas.append((os.path.join(ROOT, "tgproxy", "LICENSE"), "licenses/tgproxy"))
-for name in ("RELEASE-2.46.0.md", "RELEASE-2.45.0.md", "RELEASE-2.44.0.md", "VALIDATION-2.44.0.md", "PONYTAIL-REVIEW-2.44.0.md"):
+for name in ("RELEASE-2.47.0.md", "RELEASE-2.46.0.md", "RELEASE-2.45.0.md", "RELEASE-2.44.0.md", "VALIDATION-2.44.0.md", "PONYTAIL-REVIEW-2.44.0.md"):
     datas.append((os.path.join(ROOT, "docs", name), "release-notes"))
 
 # декларативные пресеты (единственный источник стратегий)

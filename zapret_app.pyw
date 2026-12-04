@@ -852,6 +852,11 @@ class ZapretApp(ctk.CTk):
         self._btn(box, "Удалить", self.on_remove_service, width=110).pack(side="left", padx=4)
 
         self._section(p, "Параметры обхода")
+        c = self._card_row(p, "▶", "YouTube WS",
+                           "Профиль загрузки видео. Применяется при следующем запуске пресета.")
+        self.youtube_ws_var = ctk.StringVar(value=self.cfg.get("youtube_ws", "ws-disorder"))
+        self._menu(c, list(zc.YOUTUBE_WS), self.youtube_ws_var, self._on_youtube_ws).grid(
+            row=0, column=2, rowspan=2, padx=14, pady=12)
         c = self._card_row(p, "🎮", "Игровой фильтр", "Расширяет диапазон портов для игр")
         self.game_seg = self._seg(c, ["Выкл", "TCP+UDP", "TCP", "UDP"],
                                   command=self._on_game_seg)
@@ -1346,7 +1351,7 @@ class ZapretApp(ctk.CTk):
             return
         if not messagebox.askyesno(
                 "Аварийная остановка",
-                "Будут принудительно завершены все процессы winws.exe, включая "
+                "Будут принудительно завершены все процессы winws.exe и winws2.exe, включая "
                 "запущенные другими программами. Продолжить?"):
             return
 
@@ -1794,7 +1799,7 @@ class ZapretApp(ctk.CTk):
             code = proc.wait(timeout=3)
         except Exception:
             code = proc.poll()
-        self.log_msg(f"--- winws.exe завершился (код {code}) ---")
+        self.log_msg(f"--- Движок завершился (код {code}) ---")
         self.post(self.refresh_status)
 
     def on_stop(self):
@@ -1890,6 +1895,11 @@ class ZapretApp(ctk.CTk):
         self._bg(worker)
 
     # -- настройки / инструменты ------------------------------------------ #
+    def _on_youtube_ws(self, value):
+        zc.update_config({"youtube_ws": value})
+        self.cfg["youtube_ws"] = value
+        self.log_msg("Режим YouTube WS сохранён. Для службы примените пресет кнопкой «Установить».")
+
     def _on_game_seg(self, value):
         mode = {"Выкл": "off", "TCP+UDP": "all", "TCP": "tcp", "UDP": "udp"}[value]
         zc.set_game_mode(mode)
@@ -2730,7 +2740,7 @@ class ZapretApp(ctk.CTk):
         win.geometry("760x440")
         box = ctk.CTkTextbox(win, font=("Consolas", 12), wrap="word")
         box.pack(fill="both", expand=True, padx=10, pady=10)
-        box.insert("1.0", zc.WINWS + "\n  " + "\n  ".join(args))
+        box.insert("1.0", zc.engine_for_args(args) + "\n  " + "\n  ".join(args))
         box.configure(state="disabled")
 
     # -- Telegram-прокси (встроенный) ------------------------------------- #
@@ -2976,7 +2986,7 @@ class ZapretApp(ctk.CTk):
                 svc_was_running = zc.service_running()
                 own_running = bool(self.proc and self.proc.poll() is None)
                 if zc.winws_running() and not (own_running or svc_was_running):
-                    raise RuntimeError("Найден winws.exe другой программы; поиск отменён.")
+                    raise RuntimeError("Найден движок zapret другой программы; поиск отменён.")
                 if svc_was_running:
                     zc.update_config({"svc_stopped_for_search": True})
                     self.cfg["svc_stopped_for_search"] = True
