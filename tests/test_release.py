@@ -346,7 +346,8 @@ def test_preset_tags_are_short_and_derived_from_args():
 
 def test_recovery_does_not_cycle_back_to_a_failed_strategy(monkeypatch):
     from test_health_runtime import app_stub
-    app = app_stub(_recovery_failed={"new"})
+    app = app_stub(_recovery_failed={"new": float("inf")})
+    app._watchdog_restart = lambda token: False
     switched = []
     app._switch_to = lambda name, *a, **kw: switched.append(name)
     app._recover(True)

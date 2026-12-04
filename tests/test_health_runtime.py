@@ -43,8 +43,8 @@ def app_stub(**overrides):
         runtime=RuntimeController("manual"), proc=SimpleNamespace(poll=lambda: None),
         active_args=["--old"], active_preset_name="old", _closing=False, _stop_busy=False,
         auto_running=False, auto_cancel=False, auto_fast=False, _auto_completed=False,
-        auto_best=None, auto_total_targets=3, _auto_full_pass=[], _search_results=[],
-        _auto_autoapply=False, _recovery_failed=set(), _recovery_busy=False,
+        auto_best=None, auto_total_targets=3, _search_results=[],
+        _auto_autoapply=False, _recovery_failed={}, _recovery_busy=False,
         _health_busy=False, _health_summary="Not checked", _health_checked_at=None,
         _health_state="Не проверено", _health_snapshot={},
         health_widgets={k: (Widget(), Widget(), k) for k in zc.AUTO_QUICK_HOST},
@@ -163,6 +163,69 @@ def test_R2_crashed_desired_service_is_restarted():
     assert app.recoveries == [False]
 
 
+def test_discord_homepage_up_but_gateway_down(monkeypatch):
+    app = app_stub()
+    app._recover = lambda switch, token: app.recoveries.append(switch)
+    monkeypatch.setattr(zc, "check_hosts", lambda hosts, *a: {
+        h: (h != "gateway.discord.gg", None) for h in hosts})
+    run_watchdog(app, 2)
+    assert app.recoveries == [True]
+    assert any("gateway.discord.gg" in msg for msg in app.events)
+
+
+def test_one_failed_sample_does_not_switch(monkeypatch):
+    app = app_stub()
+    missed = iter(("discord.com", "gateway.discord.gg"))
+    def check(hosts, *a):
+        failed = next(missed)
+        return {h: (h != failed, None) for h in hosts}
+    monkeypatch.setattr(zc, "check_hosts", check)
+    app._recover = lambda switch, token: app.recoveries.append(switch)
+    run_watchdog(app, 2)
+    assert not app.recoveries
+
+
+def test_failed_backup_is_retested_after_cooldown(monkeypatch):
+    app = app_stub(_recovery_failed={"new": 700, "old": 700})
+    switches = []
+    app._switch_to = lambda name, *a, **k: switches.append(name) or True
+    with monkeypatch.context() as m:
+        m.setattr(ui.time, "monotonic", lambda: 699)
+        app._recover(True)
+        assert switches == []
+        m.setattr(ui.time, "monotonic", lambda: 701)
+        app._recover(True)
+    assert switches == ["new"] and app.cfg["strategy"] == "new"
+
+
+def test_single_strategy_restarts_only_once_during_cooldown():
+    app = app_stub()
+    app.cfg["recovery_pool"] = ["old"]
+    app._watchdog_restart = lambda token: app.events.append("restart") or True
+    app._recover(True)
+    app._recover(True)
+    assert app.events.count("restart") == 1
+
+
+def test_search_without_confirmed_candidate_keeps_previous_pool():
+    app = app_stub(_auto_completed=True, _auto_context={})
+    app._auto_done()
+    assert app.cfg["recovery_pool"] == ["old", "new"]
+
+
+def test_restart_stops_retrying_when_process_is_alive_but_network_still_down():
+    app = app_stub(proc=None)
+    def restart(token):
+        app.events.append("restart")
+        app.proc = SimpleNamespace(poll=lambda: None)
+        return False
+    app._watchdog_restart = restart
+    app.runtime.wait = lambda *a: True
+    app._recover(False)
+    assert app.events.count("restart") == 1
+    assert not app.recoveries
+
+
 def test_R2_installed_but_stopped_service_is_not_started():
     app = app_stub(proc=None, runtime=RuntimeController("stopped"))
     app._recover = lambda switch, token: app.recoveries.append(switch)
@@ -276,7 +339,7 @@ def test_S6_no_starvation_and_fast_stop_requires_full_results():
 
 
 def test_R5_healthy_cycles_reset_episode(monkeypatch):
-    app = app_stub(_recovery_failed={"new"})
+    app = app_stub(_recovery_failed={"new": time.monotonic() + 600})
     monkeypatch.setattr(zc, "check_hosts", lambda hosts, *a: {h: (True, 1) for h in hosts})
     run_watchdog(app, 2)
     assert not app._recovery_failed
@@ -327,7 +390,7 @@ def test_recovery_rolls_back_candidate_that_breaks_other_service(monkeypatch):
     app._recover(True)
     assert switches == ["new", "old"]
     assert app.cfg["strategy"] == "old"
-    assert app._recovery_failed == {"new"}
+    assert set(app._recovery_failed) == {"new"}
 
 
 def test_offline_does_not_poison_recovery_pool():
@@ -436,7 +499,7 @@ def test_failed_stop_keeps_owned_process_reference(monkeypatch):
 @pytest.mark.parametrize("failed_save", [False, True])
 def test_unsuccessful_search_preserves_previous_visible_results(monkeypatch, failed_save):
     old = SearchResult("old", {"discord": 1}, 1, 3, 3, 0)
-    new = SearchResult("new", {"discord": 0}, 0, 0, 3, None)
+    new = SearchResult("new", {"discord": 1}, 1, 3, 3, 7)
     app = app_stub(_search_results=[old], auto_total_targets=1, _auto_services=["discord"])
     app.svc_vars = {s: SimpleNamespace(get=lambda s=s: s == "discord")
                     for s in ("discord", "youtube", "google")}
@@ -445,6 +508,7 @@ def test_unsuccessful_search_preserves_previous_visible_results(monkeypatch, fai
     monkeypatch.setattr(ui.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
     ui.ZapretApp.on_auto_start(app)
     app._search_results = [new]
+    app.auto_total_targets = 1
     app._auto_completed = failed_save
     app.auto_cancel = not failed_save
     app._auto_context = {}

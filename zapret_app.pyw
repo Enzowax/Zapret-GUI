@@ -177,8 +177,7 @@ class ZapretApp(ctk.CTk):
         self._tray_hinted = False
         self.active_args = None          # аргументы текущего запуска (для watchdog)
         self.active_preset_name = None   # имя текущего пресета
-        self._auto_full_pass = []        # рабочие стратегии последнего поиска
-        self._recovery_failed = set()    # не возвращаться к стратегии, уже упавшей в этом цикле
+        self._recovery_failed = {}       # имя → время следующей попытки (monotonic)
         try:
             self._logf = open(zc.current_log_path(), "a", encoding="utf-8")
             self._logf.write(f"\n===== Запуск {time.strftime('%Y-%m-%d %H:%M:%S')} "
@@ -1976,7 +1975,7 @@ class ZapretApp(ctk.CTk):
 
     def _watchdog_loop(self):
         failures, healthy = {}, 0
-        network = unknown = object()     # первая проверка только запоминает сеть
+        network = None
         episode_token = self.runtime.token
         while not self._closing:
             token = self.runtime.token
@@ -1992,9 +1991,9 @@ class ZapretApp(ctk.CTk):
                 if self.runtime.desired == "stopped":
                     continue
                 current_network = zc.network_identity()
-                if network is unknown:
+                if network is None:
                     network = current_network
-                elif current_network != network:
+                elif current_network is not None and current_network != network:
                     token = self.runtime.request(expected=token)
                     if token is None:
                         continue
@@ -2006,25 +2005,27 @@ class ZapretApp(ctk.CTk):
                 if not self._managed_bypass_running():
                     self._recover(False, token)
                     continue
-                services = self.cfg.get("recovery_services") or ["discord", "youtube"]
-                hosts = {key: zc.AUTO_QUICK_HOST[key] for key in services if key in zc.AUTO_QUICK_HOST}
-                results = zc.check_hosts(list(hosts.values()), 3, 1)
+                hosts = self._recovery_hosts()
+                if not hosts:
+                    continue
+                results = zc.check_hosts(hosts, 3, 1)
                 if not self.runtime.valid(token):
                     continue
-                failures = {key: 0 if results[host][0] else failures.get(key, 0) + 1
-                            for key, host in hosts.items()}
-                if all(results[h][0] for h in hosts.values()):
+                failures = {h: 0 if results[h][0] else failures.get(h, 0) + 1 for h in hosts}
+                if not any(failures.values()):
                     healthy += 1
                     if healthy >= 2:
                         self._recovery_failed.clear()
                 else:
                     healthy = 0
                 if any(n >= zc.WATCHDOG_FAIL_THRESHOLD for n in failures.values()):
-                    if not any(results[h][0] for h in hosts.values()):
+                    if all(failures.values()):
                         controls = zc.check_hosts(["www.microsoft.com", "www.cloudflare.com"], 3, 1)
                         if not any(ok for ok, _ in controls.values()):
                             self.log_msg("[watchdog] Нет подтверждения доступа к интернету; перебор приостановлен.")
                             continue
+                    failed = ", ".join(h for h, n in failures.items() if n >= zc.WATCHDOG_FAIL_THRESHOLD)
+                    self.log_msg(f"[watchdog] Повторный сбой TLS: {failed}")
                     self._recover(True, token)
                     failures = {}
             except Superseded:
@@ -2073,6 +2074,8 @@ class ZapretApp(ctk.CTk):
         self.runtime.check(token)
         if switch:
             original = self.active_preset_name or self.cfg.get("strategy")
+            now = time.monotonic()
+            self._recovery_failed = {name: retry for name, retry in self._recovery_failed.items() if retry > now}
             pool = self.cfg.get("recovery_pool", []) or []
             candidates = [n for n in pool if n in self.preset_by_name
                           and n != original and n not in self._recovery_failed]
@@ -2081,6 +2084,11 @@ class ZapretApp(ctk.CTk):
                                and p["name"] != original and p["name"] not in self._recovery_failed]
             if original not in self.preset_by_name:
                 self.log_msg("[watchdog] Неизвестна исходная стратегия; автоматическая смена отложена.")
+                return
+            if not candidates and original not in self._recovery_failed:
+                self._recovery_failed[original] = now + zc.RECOVERY_COOLDOWN
+                if self._watchdog_restart(token):
+                    self._notify("Обход восстановлен", f"После перезапуска проверена стратегия «{original}».")
                 return
             for name in candidates:
                 self.runtime.check(token)
@@ -2096,9 +2104,10 @@ class ZapretApp(ctk.CTk):
                             if not any(ok for ok, _ in controls.values()):
                                 self.log_msg("[watchdog] Связь пропала во время проверки; перебор приостановлен.")
                                 return  # finally restores the original strategy, without blacklisting.
-                        if self._managed_bypass_running() and all(r.reliable for r in results.values()):
-                            self.cfg["strategy"] = name
+                        if results and self._managed_bypass_running() and all(r.reliable for r in results.values()):
                             zc.update_config({"strategy": name})
+                            self.cfg["strategy"] = name
+                            self._recovery_failed[original] = time.monotonic() + zc.RECOVERY_COOLDOWN
                             self.post(lambda n=name: self.strategy_var.set(n))
                             committed = True
                             self._notify("Обход восстановлен", f"Проверена стратегия «{name}».")
@@ -2111,13 +2120,17 @@ class ZapretApp(ctk.CTk):
                     if self.runtime.valid(token) and not committed:
                         if not self._switch_to(original, token, persist=False):
                             raise RuntimeError("Не удалось восстановить исходную стратегию")
-                self._recovery_failed.add(name)
+                self._recovery_failed[name] = time.monotonic() + zc.RECOVERY_COOLDOWN
             self.log_msg("[watchdog] Подходящая замена не найдена; исходная стратегия сохранена.")
             return
         if getattr(self, "_restart_exhausted", None) is token:
             return
         for delay in (5, 15, 45):
             if not self.runtime.wait(token, delay):
+                return
+            if self._managed_bypass_running():
+                # The process came back, possibly while the internet is still offline.
+                # The ordinary health loop will test its connections on the next tick.
                 return
             try:
                 if self._watchdog_restart(token):
@@ -2929,7 +2942,6 @@ class ZapretApp(ctk.CTk):
                                  list(getattr(self, "_auto_services", [])), self.auto_total_targets)
         self.auto_total_targets = sum(len(zc.AUTO_TARGETS[s]) for s in services)
         self.auto_best = None
-        self._auto_full_pass = []
         self.auto_cancel = False
         self._auto_completed = False
         self._search_results = []
@@ -3089,7 +3101,7 @@ class ZapretApp(ctk.CTk):
         # таблицей (раньше в лог попадал только быстрый отсев фазы 1, и цифры
         # выглядели противоречиво)
         self.log_msg(f"  фаза 2 (точно): {name} — {total_str}"
-                     + (f" (~{ms} мс)" if avg_lat else ""))
+                     + (f" (~{ms} мс)" if avg_lat is not None else ""))
     def _auto_done(self):
         self.auto_running = False
         if not self.runtime.valid(self._auto_token) or not self._auto_completed:
@@ -3100,9 +3112,10 @@ class ZapretApp(ctk.CTk):
             complete = sorted((r for r in self._search_results if r.total == self.auto_total_targets),
                               key=lambda r: r.rank, reverse=True)
             pool = [r.name for r in complete]
+        if not self.auto_cancel and pool:
             changes = {"recovery_pool": pool, "recovery_services": self._auto_services,
-                       "recovery_context": self._auto_context,
-                       **({"auto_recovery": True, "last_working_strategy": pool[0]} if pool else {})}
+                       "recovery_context": self._auto_context, "auto_recovery": True,
+                       "last_working_strategy": pool[0]}
             try:
                 zc.update_config(changes)
             except Exception as exc:
@@ -3124,8 +3137,6 @@ class ZapretApp(ctk.CTk):
         results = sorted(self._search_results, key=lambda r: r.rank, reverse=True)
         best = next((r for r in results if r.total > 0), None)
         self.auto_best = (best.name, best.total, best.latency_ms) if best else None
-        self._auto_full_pass = [(r.name, r.latency_ms if r.latency_ms is not None else 1e9)
-                                for r in results if r.total == self.auto_total_targets]
         self._ensure_page("auto")
         self.btn_apply_best.configure(state="normal" if self.auto_best else "disabled")
         self.btn_install_best.configure(state="normal" if self.auto_best else "disabled")

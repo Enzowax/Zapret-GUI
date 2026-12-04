@@ -102,7 +102,7 @@ TELEGRAM_IP_RANGES = [
 ]
 
 # --- версия приложения и источник обновлений (GitHub) ---
-APP_VERSION = "2.47.0"
+APP_VERSION = "2.47.1"
 GITHUB_OWNER = "Enzowax"
 GITHUB_REPO = "Zapret-GUI"
 GITHUB_API_LATEST = (f"https://api.github.com/repos/{GITHUB_OWNER}/"
@@ -141,7 +141,7 @@ FULL_TIMEOUT = 3.0
 
 # авто-восстановление (watchdog)
 WATCHDOG_INTERVAL = 45          # сек между проверками
-WATCHDOG_HEALTH_HOSTS = ["discord.com", "www.youtube.com"]
+RECOVERY_COOLDOWN = 10 * 60     # повторная проверка неудачной стратегии
 WATCHDOG_FAIL_THRESHOLD = 2     # подряд неудачных проверок до перезапуска
 
 # встроенный Telegram-прокси (вшитый пакет tgproxy)
@@ -951,8 +951,11 @@ def set_service_running(running):
 
 
 def network_identity():
-    result = _ps("Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | "
-                 "Sort-Object InterfaceIndex,NextHop | Select-Object InterfaceIndex,NextHop | ConvertTo-Json -Compress", timeout=10)
+    try:
+        result = _ps("Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | "
+                     "Sort-Object InterfaceIndex,NextHop | Select-Object InterfaceIndex,NextHop | ConvertTo-Json -Compress", timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if result.returncode:
         return None
     return hashlib.sha256(result.stdout.strip().encode("utf-8")).hexdigest()
