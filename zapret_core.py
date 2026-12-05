@@ -20,6 +20,7 @@ import codecs
 import shutil
 import socket
 import ctypes
+from zapret_network import network_identity
 import hashlib
 import zipfile
 import asyncio
@@ -28,6 +29,11 @@ import subprocess
 import urllib.request
 import tempfile
 import ipaddress
+
+from core import config as _core_config
+from core import doh as _core_doh
+from core import updater as _core_updater
+from core import windows as _core_windows
 
 
 # --------------------------------------------------------------------------- #
@@ -102,7 +108,7 @@ TELEGRAM_IP_RANGES = [
 ]
 
 # --- версия приложения и источник обновлений (GitHub) ---
-APP_VERSION = "2.47.1"
+APP_VERSION = "2.47.2"
 GITHUB_OWNER = "Enzowax"
 GITHUB_REPO = "Zapret-GUI"
 GITHUB_API_LATEST = (f"https://api.github.com/repos/{GITHUB_OWNER}/"
@@ -211,9 +217,19 @@ def _sha256(path):
     return h.hexdigest()
 
 
+_runtime_verify_errors = []
+
+
+def runtime_verify_errors():
+    """Список (путь, ошибка) файлов, которые не удалось обновить при verify_runtime()."""
+    return list(_runtime_verify_errors)
+
+
 def verify_runtime():
     """Сверить критичные бинарники на диске со встроенными в .exe и
     перезаписать повреждённые/изменённые. Возвращает список исправленных."""
+    global _runtime_verify_errors
+    _runtime_verify_errors = []
     src = _meipass()
     if not src or not os.path.isdir(src):
         return []
@@ -229,10 +245,11 @@ def verify_runtime():
                 continue
             try:
                 if (not os.path.isfile(dp)) or _sha256(sp) != _sha256(dp):
+                    os.makedirs(d, exist_ok=True)
                     shutil.copy2(sp, dp)
                     fixed.append(dp)
-            except Exception:
-                pass
+            except Exception as exc:
+                _runtime_verify_errors.append((dp, str(exc)))
     return fixed
 
 
@@ -252,18 +269,36 @@ def refresh_defaults():
     if cfg.get("defaults_version") == APP_VERSION:
         return []
     refreshed = []
+    complete = True
     presets_src = os.path.join(src, "presets.json")
     if os.path.isfile(presets_src):
-        with open(presets_src, encoding="utf-8") as f:
-            incoming = json.load(f)
-        names = {p["name"] for p in incoming["presets"]}
-        incoming["presets"].extend(p for p in load_presets() if p["name"] not in names)
-        if os.path.isfile(PRESETS_JSON):
-            shutil.copy2(PRESETS_JSON, PRESETS_JSON + ".backup")
-        _atomic_write(PRESETS_JSON, json.dumps(incoming, ensure_ascii=False,
-                                              indent=2).encode("utf-8"))
-        refreshed.append(PRESETS_JSON)
-    complete = True
+        try:
+            with open(presets_src, encoding="utf-8") as f:
+                incoming = json.load(f)
+            names = {p["name"] for p in incoming["presets"]}
+            ids = {p["id"] for p in incoming["presets"] if isinstance(p.get("id"), str)}
+            for p in load_presets():
+                if p["name"] in names:
+                    continue
+                row = dict(p)
+                if isinstance(row.get("id"), str) and row["id"] in ids:
+                    base_id = _preset_id(row["name"])
+                    cand, idx = base_id, 2
+                    while cand in ids:
+                        cand = f"{base_id}_{idx}"
+                        idx += 1
+                    row["id"] = cand
+                if isinstance(row.get("id"), str):
+                    ids.add(row["id"])
+                incoming["presets"].append(row)
+            validate_presets(incoming)
+            if os.path.isfile(PRESETS_JSON):
+                shutil.copy2(PRESETS_JSON, PRESETS_JSON + ".backup")
+            _atomic_write(PRESETS_JSON, json.dumps(incoming, ensure_ascii=False,
+                                                  indent=2).encode("utf-8"))
+            refreshed.append(PRESETS_JSON)
+        except Exception:
+            complete = False
     for rel in REFRESH_DEFAULT_FILES:
         sp, dp = os.path.join(src, rel), os.path.join(BASE, rel)
         if not os.path.isfile(sp):
@@ -309,18 +344,11 @@ def run_hidden(cmd, shell=False, timeout=30):
 
 
 def is_admin():
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
+    return _core_windows.is_admin()
 
 
 def relaunch_as_admin():
-    if getattr(sys, "frozen", False):
-        exe, params = sys.executable, ""
-    else:
-        exe, params = sys.executable, f'"{os.path.abspath(sys.argv[0])}"'
-    return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, BASE, 1)
+    return _core_windows.relaunch_as_admin(BASE, ctypes_mod=ctypes, sys_mod=sys)
 
 
 # --------------------------------------------------------------------------- #
@@ -715,73 +743,32 @@ def ipset_enabled():
     return not get_ipset_status().startswith("none")
 
 
+_config_store = _core_config.ConfigStore()
+_cfg_write_lock = _config_store.lock
+
+
 def _retry_locked(action, attempts=20, delay=0.05):
-    """Повторить файловую операцию, пока файл кратко занят (Windows: AV, индексатор
-    или другой поток держит его открытым — тогда open/os.replace дают PermissionError)."""
-    for attempt in range(attempts):
-        try:
-            return action()
-        except PermissionError:
-            if attempt == attempts - 1:
-                raise
-            time.sleep(delay)
-
-
-def _read_config_file():
-    with open(CONFIG_FILE, encoding="utf-8") as f:
-        return json.load(f)
+    """Повторить файловую операцию, пока файл кратко занят (Windows: AV/индексатор)."""
+    return _core_config.retry_locked(action, attempts=attempts, delay=delay, sleep_fn=time.sleep)
 
 
 def load_config():
-    try:
-        data = _retry_locked(_read_config_file)
-        if not isinstance(data, dict):
-            raise ValueError("Настройки должны быть объектом")
-        return data
-    except FileNotFoundError:
-        return {}
-    except (ValueError, UnicodeError):
-        # Preserve evidence before allowing defaults to replace damaged settings.
-        backup = CONFIG_FILE + f".{time.time_ns()}.broken"
-        shutil.copy2(CONFIG_FILE, backup)
-        return {}
-
-
-_cfg_write_lock = threading.RLock()
+    return _config_store.load(CONFIG_FILE, retry_fn=_retry_locked, replace_fn=os.replace)
 
 
 def _atomic_write(path, data):
     """Сначала записать новый файл целиком, затем заменить старый."""
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".zapret-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        _retry_locked(lambda: os.replace(tmp, path))
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+    return _core_config.atomic_write(path, data, replace_fn=os.replace, retry_fn=_retry_locked)
 
 
 def save_config(cfg):
     """Полная замена при импорте. Для изменения отдельных полей — update_config."""
-    with _cfg_write_lock:
-        _atomic_write(CONFIG_FILE, json.dumps(dict(cfg), ensure_ascii=False,
-                                             indent=2).encode("utf-8"))
+    _config_store.save(CONFIG_FILE, cfg, write_fn=_atomic_write)
 
 
 def update_config(changes, remove=()):
     """Менять только указанные поля, сохраняя изменения других потоков."""
-    with _cfg_write_lock:
-        cfg = load_config()
-        cfg.update(changes)
-        for key in remove:
-            cfg.pop(key, None)
-        save_config(cfg)
-        return cfg
+    return _config_store.update(CONFIG_FILE, changes, remove, load_fn=load_config, save_fn=save_config)
 
 
 def export_settings(path):
@@ -820,34 +807,9 @@ def validate_presets(data):
 
 def _write_transaction(files):
     """Rollback a failed multi-file replacement; retain backups if rollback fails."""
-    previous = {}
-    for path in files:
-        try:
-            with open(path, "rb") as f:
-                previous[path] = f.read()
-        except FileNotFoundError:
-            previous[path] = None
-    for path, data in previous.items():
-        if data is not None:
-            _atomic_write(path + ".backup", data)
-    changed = []
-    try:
-        for path, data in files.items():
-            _atomic_write(path, data)
-            changed.append(path)
-    except Exception as error:
-        failures = []
-        for path in reversed(changed):
-            try:
-                if previous[path] is None:
-                    os.remove(path)
-                else:
-                    _atomic_write(path, previous[path])
-            except OSError as exc:
-                failures.append(str(exc))
-        if failures:
-            raise RuntimeError("Неполный откат; сохранены .backup: " + "; ".join(failures)) from error
-        raise
+    _core_config.write_transaction(files, write_fn=_atomic_write)
+    if CONFIG_FILE in files:
+        _config_store.invalidate()
 
 
 def _validate_config(cfg):
@@ -917,12 +879,15 @@ def import_settings(path):
 # --------------------------------------------------------------------------- #
 #  Процесс / служба
 # --------------------------------------------------------------------------- #
+def running_engines():
+    result = run_hidden(["tasklist", "/FI", "IMAGENAME eq winws*", "/FO", "CSV", "/NH"])
+    if result.returncode:
+        raise OSError("Windows не предоставила список процессов")
+    return sorted(set(re.findall(r'^"(winws2?\.exe)",', result.stdout.lower(), re.M)))
+
+
 def winws_running():
-    try:
-        out = run_hidden(["tasklist", "/FI", "IMAGENAME eq winws*", "/FO", "CSV", "/NH"]).stdout
-        return bool(re.search(r'^"winws2?\.exe",', out, re.I | re.M))
-    except Exception:
-        return False
+    return bool(running_engines())
 
 
 def service_installed():
@@ -948,17 +913,6 @@ def set_service_running(running):
             return
         time.sleep(0.25)
     raise RuntimeError((result.stderr or result.stdout or "Состояние службы не изменилось").strip())
-
-
-def network_identity():
-    try:
-        result = _ps("Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | "
-                     "Sort-Object InterfaceIndex,NextHop | Select-Object InterfaceIndex,NextHop | ConvertTo-Json -Compress", timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode:
-        return None
-    return hashlib.sha256(result.stdout.strip().encode("utf-8")).hexdigest()
 
 
 def recovery_context(presets, services):
@@ -1078,30 +1032,48 @@ def install_service(display_name, argstr, mode, cancelled=lambda: False):
     logs = []
     if cancelled():
         return False, "Установка отменена"
-    if service_installed():
+    was_installed = service_installed()
+    was_running = False
+    if was_installed:
+        was_running = service_running()
         try:
             set_service_running(False)
         except RuntimeError as exc:
             return False, str(exc)
+
+    def _restore_if_stopped():
+        if was_running:
+            try:
+                set_service_running(True)
+            except Exception:
+                pass
+
     enable_tcp_timestamps()
 
     binpath = subprocess.list2cmdline([engine_for_args(args)] + args)
     if cancelled():
+        _restore_if_stopped()
         return False, "Установка отменена"
-    res = run_hidden(["sc", "config" if service_installed() else "create", SERVICE_NAME, "binPath=", binpath,
+    res = run_hidden(["sc", "config" if was_installed else "create", SERVICE_NAME, "binPath=", binpath,
                       "DisplayName=", "zapret", "start=", "auto"])
     logs.append((res.stdout or res.stderr).strip())
     if res.returncode:
+        _restore_if_stopped()
         return False, "\n".join(logs)
     run_hidden(["sc", "description", SERVICE_NAME, "Zapret DPI bypass software"])
     if cancelled():
+        _restore_if_stopped()
         return False, "Установка отменена"
-    sres = run_hidden(["sc", "start", SERVICE_NAME])
-    logs.append((sres.stdout or sres.stderr).strip())
+    try:
+        set_service_running(True)
+    except RuntimeError as exc:
+        return False, "\n".join([*logs, str(exc)])
+    if cancelled():
+        return False, "Установка отменена"
 
     run_hidden(["reg", "add", r"HKLM\System\CurrentControlSet\Services\zapret",
                 "/v", "zapret-discord-youtube", "/t", "REG_SZ", "/d", display_name, "/f"])
-    return sres.returncode == 0 and service_running(), "\n".join(x for x in logs if x)
+    return True, "\n".join(x for x in logs if x)
 
 
 def remove_service():
@@ -1115,7 +1087,9 @@ def update_ipset():
     try:
         req = urllib.request.Request(IPSET_URL, headers={"Cache-Control": "no-cache"})
         with urllib.request.urlopen(req, timeout=15) as r:
-            data = r.read()
+            data = r.read(16 * 1024 * 1024 + 1)
+        if len(data) > 16 * 1024 * 1024:
+            raise ValueError("получен слишком большой IPSet (>16 МБ)")
         entries = [x.strip() for x in data.decode("utf-8-sig").splitlines()
                    if x.strip() and not x.lstrip().startswith("#")]
         if not entries:
@@ -1302,7 +1276,20 @@ def diagnose():
         "есть" if admin else "winws не сможет работать — запустите от администратора",
         None if admin else "relaunch_admin")
 
-    bfe = "RUNNING" in run_hidden(["sc", "query", "BFE"]).stdout.upper()
+    svc_names = ["BFE", "WinDivert", *CONFLICTING_SERVICES, *NIC_CONFLICT.keys()]
+    scm_states = _core_windows.query_services_win32(svc_names)
+
+    def _svc_exists(name):
+        if scm_states is not None and name in scm_states:
+            return scm_states[name] != "absent"
+        return run_hidden(["sc", "query", name]).returncode == 0
+
+    def _svc_running(name):
+        if scm_states is not None and name in scm_states:
+            return scm_states[name] == "running"
+        return "RUNNING" in run_hidden(["sc", "query", name]).stdout.upper()
+
+    bfe = _svc_running("BFE")
     add("Base Filtering Engine (BFE)", "ok" if bfe else "bad",
         "служба запущена" if bfe else "нужна для WinDivert — запустите службу",
         None if bfe else "start_bfe")
@@ -1313,14 +1300,26 @@ def diagnose():
         "WinDivert64.sys и WinDivert.dll на месте" if (sys_ok and dll_ok)
         else "в bin\\ не хватает файлов драйвера")
 
-    wd_exists = run_hidden(["sc", "query", "WinDivert"]).returncode == 0
-    running = winws_running()
-    if wd_exists and not running:
+    wd_exists = _svc_exists("WinDivert")
+    try:
+        engines = running_engines()
+    except (OSError, subprocess.SubprocessError):
+        engines = None
+    if engines == ["winws.exe"]:
+        add("Процессы zapret", "warn", "Работает winws.exe первого поколения. Если используете службу "
+            "с новым встроенным пресетом, выберите его в «Управлении» и нажмите «Служба zapret → Установить».")
+    else:
+        add("Процессы zapret", "warn" if engines is None or len(engines) > 1 else "ok",
+            "Не удалось прочитать список процессов" if engines is None else
+            ", ".join(engines) if engines else "Движок остановлен")
+    if engines is None:
+        add("Драйвер WinDivert", "warn", "Не удалось определить, используется ли драйвер")
+    elif wd_exists and not engines:
         add("Драйвер WinDivert", "warn",
-            "служба драйвера зависла от прошлого запуска", "reset_windivert")
+            "Драйвер установлен, процессы zapret не обнаружены. WinDivert может использовать другая программа.")
     else:
         add("Драйвер WinDivert", "ok",
-            "загружен (обход работает)" if wd_exists
+            "Служба драйвера установлена" if wd_exists
             else "не загружен (норма, когда обход выключен)")
 
     ts = tcp_timestamps_enabled()
@@ -1329,20 +1328,24 @@ def diagnose():
                                if ts is False else "не удалось определить"),
         None if ts else "enable_ts")
 
-    found_svc = [s for s in CONFLICTING_SERVICES
-                 if run_hidden(["sc", "query", s]).returncode == 0]
+    found_svc = [s for s in CONFLICTING_SERVICES if _svc_exists(s)]
     add("Конфликтующие службы обхода", "ok" if not found_svc else "warn",
         "не найдено" if not found_svc else "найдено: " + ", ".join(found_svc),
         None if not found_svc else "stop_conflicts")
 
-    tl = run_hidden(["tasklist"]).stdout.lower()
-    found_proc = sorted({p for p in DPI_CONFLICT_PROCS if p in tl})
+    tl_res = run_hidden(["tasklist", "/FO", "CSV", "/NH"])
+    running_names = set(re.findall(r'^"([^"]+)",', tl_res.stdout.lower(), re.M))
+    found_proc = sorted(p for p in DPI_CONFLICT_PROCS if p in running_names)
     add("Сторонние DPI-программы", "ok" if not found_proc else "warn",
         "не запущены" if not found_proc else "запущены: " + ", ".join(found_proc),
         None if not found_proc else "stop_conflicts")
 
-    nic = [label for svc, label in NIC_CONFLICT.items()
-           if run_hidden(["sc", "query", svc]).returncode == 0]
+    if not BASE.isascii():
+        add("Путь к папке программы", "warn",
+            "Путь содержит кириллицу — winws2 (Cygwin) и служба Windows могут работать нестабильно. "
+            "Рекомендуется перенести папку в путь из латиницы (например, C:\\Zapret).")
+
+    nic = [label for svc, label in NIC_CONFLICT.items() if _svc_exists(svc)]
     add("Сетевые оптимизаторы", "ok" if not nic else "warn",
         "не обнаружены" if not nic
         else "обнаружено: " + ", ".join(nic) + " — могут мешать WinDivert")
@@ -1362,12 +1365,13 @@ def diagnose():
         else "выключен — можно включить на «Управлении»")
 
     try:
-        res = check_hosts(["discord.com", "www.youtube.com"], 3.0, attempts=1)
-        okn = sum(1 for h in res if res[h][0])
-    except Exception:
-        okn = 0
-    add("Доступность Discord/YouTube", "ok" if okn == 2 else ("warn" if okn == 1 else "bad"),
-        f"{okn}/2 доступны по TLS")
+        hosts = AUTO_TARGETS["discord"] + ["www.youtube.com"]
+        res = check_hosts(hosts, 3.0, attempts=1)
+        failed = [h for h in hosts if not res[h][0]]
+        add("TLS-соединения Discord и YouTube", "bad" if len(failed) == len(hosts) else "warn" if failed else "ok",
+            "Недоступны: " + ", ".join(failed) if failed else "Сайт, шлюз и CDN Discord, а также сайт YouTube доступны")
+    except Exception as exc:
+        add("TLS-соединения Discord и YouTube", "warn", f"Ошибка проверки: {exc}")
 
     return items
 
@@ -1423,137 +1427,38 @@ def apply_fix(key):
 
 
 # --------------------------------------------------------------------------- #
-#  Самообновление через GitHub Releases
+#  Самообновление через GitHub Releases (реализация в core/updater.py)
 # --------------------------------------------------------------------------- #
 def _version_tuple(v):
-    v = (v or "").strip().lstrip("vV")
-    out = []
-    for part in re.split(r"[.\-+]", v):
-        out.append(int(part) if part.isdigit() else 0)
-    return tuple(out) or (0,)
+    return _core_updater.version_tuple(v)
 
 
 def check_update(timeout=10):
     """Проверить последний релиз на GitHub.
     -> {available, current, latest, url, notes} или {error}."""
-    try:
-        req = urllib.request.Request(
-            GITHUB_API_LATEST,
-            headers={"Accept": "application/vnd.github+json",
-                     "User-Agent": "ZapretGUI"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
-        latest = (data.get("tag_name") or "").strip()
-        notes = data.get("body") or ""
-        url, size, digest = "", 0, ""
-        for a in data.get("assets", []):
-            if a.get("name", "").lower() == "zapretcontrol.zip":
-                url = a.get("browser_download_url", "")
-                size = int(a.get("size") or 0)
-                digest = a.get("digest") or ""
-                break
-        if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", digest):
-            digest = ""
-            asset = next((a for a in data.get("assets", [])
-                          if a.get("name", "").lower() in ("zapretcontrol.zip.sha256", "sha256sums.txt")), None)
-            if asset:
-                checksum_url = asset.get("browser_download_url", "")
-                if checksum_url.startswith(f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/"):
-                    try:
-                        with urllib.request.urlopen(checksum_url, timeout=timeout) as response:
-                            text = response.read(65536).decode("utf-8-sig")
-                        for line in text.splitlines():
-                            match = re.fullmatch(r"([a-fA-F0-9]{64})(?:\s+\*?ZapretControl\.zip)?", line.strip())
-                            if match:
-                                digest = "sha256:" + match[1].lower()
-                                break
-                    except (OSError, UnicodeError):
-                        pass
-        available = bool(latest) and _version_tuple(latest) > _version_tuple(APP_VERSION)
-        return {"available": available, "current": APP_VERSION,
-                "latest": latest or "?", "url": url, "size": size,
-                "digest": digest, "notes": notes}
-    except Exception as e:
-        return {"error": str(e)}
+    return _core_updater.check_update(
+        api_url=GITHUB_API_LATEST, owner=GITHUB_OWNER, repo=GITHUB_REPO,
+        current_version=APP_VERSION, timeout=timeout, urlopen_fn=urllib.request.urlopen,
+    )
 
 
 def download_update(url, dest, progress_cb=None, timeout=180, expected_size=0,
                     expected_digest=""):
-    """Скачать архив обновления с проверкой целостности по размеру."""
-    if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", expected_digest or ""):
-        raise RuntimeError("Нет проверенной SHA-256; скачайте обновление вручную")
-    req = urllib.request.Request(url, headers={"User-Agent": "ZapretGUI"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        total = int(r.headers.get("Content-Length") or expected_size or 0)
-        got = 0
-        with open(dest, "wb") as f:
-            while True:
-                chunk = r.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-                got += len(chunk)
-                if progress_cb and total:
-                    progress_cb(got / total)
-    if expected_size and os.path.getsize(dest) != expected_size:
-        raise RuntimeError("Размер загрузки не совпал — повреждённый файл")
-    if expected_digest:
-        kind, _, digest = expected_digest.partition(":")
-        if kind != "sha256" or _sha256(dest) != digest.lower():
-            raise RuntimeError("Контрольная сумма загрузки не совпала")
-    return dest
+    """Скачать архив обновления с проверкой целостности по размеру и SHA-256."""
+    return _core_updater.download_update(
+        url, dest, progress_cb=progress_cb, timeout=timeout,
+        expected_size=expected_size, expected_digest=expected_digest,
+        urlopen_fn=urllib.request.urlopen, sha256_fn=_sha256,
+    )
 
 
 def apply_update(zip_path, expected_digest=""):
     """Подготовить onedir-обновление; отдельный PowerShell ждёт выхода GUI."""
-    if not getattr(sys, "frozen", False):
-        raise RuntimeError("Самообновление доступно только в собранном приложении")
-    if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", expected_digest or ""):
-        raise RuntimeError("Нет проверенной SHA-256 архива обновления")
-    install_dir = os.path.dirname(os.path.abspath(sys.executable))
-    with open(zip_path, "rb") as source:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: source.read(65536), b""):
-            digest.update(chunk)
-        if digest.hexdigest() != expected_digest.partition(":")[2].lower():
-            raise RuntimeError("SHA-256 архива изменилась перед установкой")
-        source.seek(0)
-        with zipfile.ZipFile(source) as archive:
-            for info in archive.infolist():
-                parts = info.filename.replace("\\", "/").split("/")
-                if (parts[0] != "ZapretControl" or ".." in parts
-                        or any(":" in part for part in parts)
-                        or (info.external_attr >> 16) & 0o170000 == 0o120000):
-                    raise RuntimeError("Недопустимый путь в архиве обновления")
-                if len(parts) > 1 and parts[1] not in ("", "ZapretControl.exe", "_internal"):
-                    raise RuntimeError("Неожиданная структура архива обновления")
-            stage = tempfile.mkdtemp(prefix="zapret_upd_")
-            archive.extractall(stage)
-    src = os.path.join(stage, "ZapretControl")
-    if not os.path.isfile(os.path.join(src, "ZapretControl.exe")) or not os.path.isdir(
-            os.path.join(src, "_internal")):
-        raise RuntimeError("В архиве нет полной сборки ZapretControl")
-    # ponytail: staging сохраняется при ошибке для ручного восстановления;
-    # успешное обновление удаляет только проверенную папку распаковки.
-    quote = lambda value: "'" + value.replace("'", "''") + "'"
-    script = (
-        "$ErrorActionPreference='Stop'\n"
-        f"$stage={quote(stage)}; $source={quote(src)}; $install={quote(install_dir)}\n"
-        "try {\n"
-        f"Wait-Process -Id {os.getpid()} -ErrorAction SilentlyContinue\n"
-        "& robocopy $source $install /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP\n"
-        "if ($LASTEXITCODE -ge 8) { throw ('Ошибка копирования: '+$LASTEXITCODE) }\n"
-        "Start-Process -FilePath (Join-Path $install 'ZapretControl.exe') -WorkingDirectory $install\n"
-        "if ((Split-Path -Parent ([IO.Path]::GetFullPath($source))) -ne $stage) { throw 'Invalid cleanup path' }\n"
-        "Remove-Item -LiteralPath $source -Recurse -Force\n"
-        "} catch { $_ | Out-String | Set-Content -LiteralPath (Join-Path $stage 'update-error.txt'); exit 1 }\n"
+    return _core_updater.apply_update(
+        zip_path, expected_digest=expected_digest, sys_mod=sys,
+        mkdtemp_fn=tempfile.mkdtemp, popen_fn=subprocess.Popen,
+        creationflags=CREATE_NO_WINDOW, startupinfo_fn=_startupinfo,
     )
-    helper = os.path.join(stage, "update.ps1")
-    with open(helper, "w", encoding="utf-8-sig") as f:
-        f.write(script)
-    subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                      "-File", helper], creationflags=CREATE_NO_WINDOW,
-                     startupinfo=_startupinfo())
 
 
 # --------------------------------------------------------------------------- #
@@ -1601,6 +1506,7 @@ _tg_thread = None          # поток с asyncio-циклом прокси
 _tg_async = None           # (loop, stop_event)
 _tg_error = ""             # последняя ошибка запуска
 _tg_lock = threading.Lock()
+_tg_state_lock = threading.Lock()
 
 
 def tg_get_secret():
@@ -1690,27 +1596,42 @@ def tg_proxy_log_path():
     return TG_PROXY_LOG
 
 
-def tg_proxy_stats():
-    """Распарсить последнюю строку 'stats:' из лога прокси (ws/cf/tcp/up/down…).
-    -> dict ключ→строка, или None если статистики ещё нет."""
-    if not os.path.exists(TG_PROXY_LOG):
-        return None
-    last = None
-    try:
-        with open(TG_PROXY_LOG, encoding="utf-8", errors="replace") as f:
-            for ln in f:
-                if "stats:" in ln:
-                    last = ln
-    except Exception:
-        return None
-    if not last:
-        return None
+def _parse_proxy_stats_line(summary):
     out = {}
-    for tok in last.split("stats:", 1)[1].replace("|", " ").split():
+    for tok in summary.replace("|", " ").split():
         if "=" in tok:
             k, v = tok.split("=", 1)
             out[k] = v
     return out or None
+
+
+def tg_proxy_stats():
+    """Статистика встроенного прокси (ws/cf/tcp/up/down…).
+    Когда прокси работает в этом процессе, читает счётчики напрямую из памяти
+    без чтения лог-файла; иначе парсит хвост logs/tg_proxy.log."""
+    if tg_proxy_running():
+        try:
+            from tgproxy.stats import stats as _live_stats
+            return _parse_proxy_stats_line(_live_stats.summary())
+        except Exception:
+            pass
+    if not os.path.exists(TG_PROXY_LOG):
+        return None
+    last = None
+    try:
+        with open(TG_PROXY_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            chunk = f.read().decode("utf-8", errors="replace")
+        for ln in chunk.splitlines():
+            if "stats:" in ln:
+                last = ln
+    except Exception:
+        return None
+    if not last:
+        return None
+    return _parse_proxy_stats_line(last.split("stats:", 1)[1])
 
 
 def _setup_proxy_logging():
@@ -1759,20 +1680,24 @@ def _tg_proxy_start_locked():
     proxy_config.fallback_cfproxy = bool(load_config().get("tg_cfproxy", True))
     loop = asyncio.new_event_loop()
     ev = asyncio.Event()
-    _tg_async = (loop, ev)  # остановка возможна сразу после запуска потока
+    pair = (loop, ev)
+    with _tg_state_lock:
+        _tg_async = pair  # остановка возможна сразу после запуска потока
 
     def runner():
         global _tg_async, _tg_error
         try:
-            with asyncio.Runner(loop_factory=lambda: loop) as runner:
+            with asyncio.Runner(loop_factory=lambda: loop) as async_runner:
                 asyncio.set_event_loop(loop)
-                runner.run(_run(stop_event=ev))
+                async_runner.run(_run(stop_event=ev))
         except Exception as exc:
             _tg_error = repr(exc)
         finally:
             from tgproxy.config import _refresh_stop
             _refresh_stop.set()
-            _tg_async = None
+            with _tg_state_lock:
+                if _tg_async is pair:
+                    _tg_async = None
 
     _tg_thread = threading.Thread(target=runner, daemon=True, name="tg-proxy")
     _tg_thread.start()
@@ -1781,8 +1706,10 @@ def _tg_proxy_start_locked():
 def tg_proxy_stop():
     global _tg_thread, _tg_async
     with _tg_lock:
-        if _tg_async:
-            loop, ev = _tg_async
+        with _tg_state_lock:
+            pair = _tg_async
+        if pair:
+            loop, ev = pair
             try:
                 loop.call_soon_threadsafe(ev.set)
             except RuntimeError:
@@ -1804,13 +1731,7 @@ def current_log_path():
 
 def acquire_single_instance(name="ZapretGUI_singleton_mutex"):
     """Создать именованный мьютекс. None — если копия уже запущена."""
-    try:
-        h = ctypes.windll.kernel32.CreateMutexW(None, False, name)
-        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-            return None
-        return h
-    except Exception:
-        return 1  # не смогли проверить — разрешаем запуск
+    return _core_windows.acquire_single_instance(name)
 
 
 def make_support_bundle():
@@ -1822,7 +1743,6 @@ def make_support_bundle():
         f"frozen      = {getattr(sys, 'frozen', False)}",
         "base        = [hidden]",
         f"admin       = {is_admin()}",
-        f"winws_run   = {winws_running()}",
         f"service     = installed={service_installed()} running={service_running()}",
         f"tgws_run    = {tg_proxy_running()}",
         "",
@@ -1862,12 +1782,10 @@ def _redact_secrets(text):
 
 
 # --------------------------------------------------------------------------- #
-#  Шифрованный DNS (DoH) — Фаза 4
+#  Шифрованный DNS (DoH) — реализация в core/doh.py
 # --------------------------------------------------------------------------- #
-DOH_PROVIDERS = {
-    "cloudflare": (["1.1.1.1", "1.0.0.1"], "https://cloudflare-dns.com/dns-query"),
-    "google":     (["8.8.8.8", "8.8.4.4"], "https://dns.google/dns-query"),
-}
+DOH_PROVIDERS = _core_doh.DOH_PROVIDERS
+_doh_lock = _core_doh.doh_lock
 
 
 def _ps(script, timeout=40):
@@ -1882,30 +1800,7 @@ def doh_status():
 
 
 def _doh_previous(value):
-    """Привести сохранённый DNS к безопасному списку IPv4-адресов.
-
-    В конфиге старых версий адреса хранились строкой через запятую; новый
-    формат — массив. Недопустимые значения отбрасываются до формирования PS.
-    """
-    if not isinstance(value, dict):
-        return {}
-    result = {}
-    for index, servers in value.items():
-        if not str(index).isdigit() or int(index) < 1:
-            continue
-        raw = servers.split(",") if isinstance(servers, str) else servers
-        if not isinstance(raw, (list, tuple)):
-            continue
-        valid = []
-        for server in raw:
-            try:
-                ip = ipaddress.ip_address(str(server).strip())
-            except ValueError:
-                continue
-            if ip.version == 4:
-                valid.append(str(ip))
-        result[str(int(index))] = valid
-    return result
+    return _core_doh.doh_previous(value)
 
 
 def _ps_checked(script, action):
@@ -1917,158 +1812,33 @@ def _ps_checked(script, action):
 
 
 def _doh_register_script(ips, tmpl):
-    ps_ips = ",".join(f"'{x}'" for x in ips)
-    return (
-        "$ErrorActionPreference='Stop'\n"
-        f"$ips=@({ps_ips}); $tmpl='{tmpl}'\n"
-        "foreach($ip in $ips){ try{ Add-DnsClientDohServerAddress -ServerAddress $ip "
-        "-DohTemplate $tmpl -AllowFallbackToUdp $false -AutoUpgrade $true -ErrorAction Stop }"
-        "catch{ Set-DnsClientDohServerAddress -ServerAddress $ip -DohTemplate $tmpl "
-        "-AllowFallbackToUdp $false -AutoUpgrade $true -ErrorAction Stop } }\n"
-    )
-
-
-_doh_lock = threading.Lock()
-
-
-def _dns_snapshot():
-    script = r"""
-$ErrorActionPreference='Stop'
-$result=@{}
-foreach($a in @(Get-NetAdapter | Where-Object {$_.Status -eq 'Up'})){
-    # Some Windows builds format InterfaceGuid with braces. Normalize before
-    # adding the registry key's required single pair of braces.
-    $guid=$a.InterfaceGuid.ToString().Trim('{}')
-    $key='HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{'+$guid+'}'
-    $reg=Get-ItemProperty -LiteralPath $key -ErrorAction Stop
-    $result[[string]$a.ifIndex]=@{
-        guid=$guid
-        automatic=[string]::IsNullOrWhiteSpace([string]$reg.NameServer)
-        servers=@((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses)
-    }
-}
-$result | ConvertTo-Json -Depth 5 -Compress
-"""
-    result = _ps_checked(script, "Не удалось сохранить исходный DNS")
-    try:
-        data = json.loads(result.stdout.strip().splitlines()[-1])
-        return _validate_dns_snapshot(data)
-    except (ValueError, IndexError, TypeError) as exc:
-        raise RuntimeError("Неверный снимок DNS; настройки не изменены") from exc
+    return _core_doh.doh_register_script(ips, tmpl)
 
 
 def _validate_dns_snapshot(data):
-    import uuid
-    if not isinstance(data, dict) or not data:
-        raise ValueError("Нет адаптеров в снимке DNS")
-    for index, entry in data.items():
-        if not str(index).isdigit() or int(index) < 1 or not isinstance(entry, dict):
-            raise ValueError("Неверный адаптер DNS")
-        if not isinstance(entry.get("guid"), str):
-            raise ValueError("Нет идентификатора адаптера")
-        uuid.UUID(entry["guid"])
-        if type(entry.get("automatic")) is not bool or not isinstance(entry.get("servers"), list):
-            raise ValueError("Неверный режим DNS")
-        for ip in entry["servers"]:
-            if ipaddress.ip_address(ip).version != 4:
-                raise ValueError("Ожидался IPv4 DNS")
-        if not entry["automatic"] and not entry["servers"]:
-            raise ValueError("Пустой статический DNS")
-    return data
+    return _core_doh.validate_dns_snapshot(data)
+
+
+def _dns_snapshot():
+    return _core_doh.dns_snapshot(_ps_checked)
 
 
 def _dns_apply(snapshot, ips=None):
-    # Restrict changes to IPv4 and resolve adapters by GUID (indices can be reused).
-    _validate_dns_snapshot(snapshot)
-    # An adapter that was removed or unplugged since the snapshot is skipped,
-    # otherwise one missing VPN/USB adapter would block restoring all others.
-    commands = ["$ErrorActionPreference='Stop'", "$errors=@()", "$skipped=0"]
-    for entry in snapshot.values():
-        import uuid
-        guid = str(uuid.UUID(entry["guid"]))
-        servers = ips if ips is not None else entry["servers"]
-        automatic = ips is None and entry["automatic"]
-        commands += [
-            "try {",
-            f"$a=Get-NetAdapter -IncludeHidden | Where-Object {{$_.InterfaceGuid.ToString().Trim('{{}}') -eq '{guid}'}}",
-            "if(-not $a -or $a.Status -eq 'Not Present'){ $skipped++ } else {",
-            "$dns=Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction Stop",
-        ]
-        if automatic:
-            commands.append("$dns | Set-DnsClientServerAddress -ResetServerAddresses -ErrorAction Stop")
-            commands.append(f"$reg=Get-ItemProperty -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\{{{guid}}}'")
-            commands.append("if(-not [string]::IsNullOrWhiteSpace([string]$reg.NameServer)){throw 'Автоматический DNS не восстановлен'}")
-        else:
-            values = ",".join(repr(str(ipaddress.ip_address(ip))) for ip in servers)
-            commands.append(f"$expected=@({values})")
-            commands.append("$dns | Set-DnsClientServerAddress -ServerAddresses $expected -ErrorAction Stop")
-            commands.append("$actual=@((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4).ServerAddresses)")
-            commands.append("if($actual.Count -ne $expected.Count -or (Compare-Object $actual $expected)){throw 'DNS не применён'}")
-        commands.append("} } catch { $errors += $_.Exception.Message }")
-    commands += ["if($errors.Count){throw ($errors -join '; ')}", "Clear-DnsClientCache -ErrorAction Stop",
-                 "'SKIPPED:'+$skipped"]
-    res = _ps_checked("\n".join(commands), "Не удалось применить DNS")
-    match = re.search(r"SKIPPED:(\d+)", getattr(res, "stdout", "") or "")
-    return int(match[1]) if match else 0
+    return _core_doh.dns_apply(snapshot, ips, _ps_checked)
 
 
 def doh_enable(provider="cloudflare"):
-    if provider not in DOH_PROVIDERS:
-        raise ValueError("Неизвестный DoH-провайдер")
-    with _doh_lock:
-        cfg = load_config()
-        if cfg.get("doh_pending"):
-            raise RuntimeError("Сначала восстановите DNS после незавершённой операции")
-        current = _dns_snapshot()
-        saved = dict(cfg.get("doh_snapshot") or {})
-        if cfg.get("doh_enabled") and not saved:
-            raise RuntimeError("Сначала отключите прежний DoH: отсутствует снимок режима DNS")
-        known_guids = {entry["guid"].lower() for entry in saved.values()}
-        for index, entry in current.items():
-            if entry["guid"].lower() not in known_guids:
-                if index in saved:
-                    raise RuntimeError("Индекс адаптера изменился; сначала восстановите DNS")
-                saved[index] = entry
-        _validate_dns_snapshot(saved)
-        # A durable snapshot precedes every system mutation.
-        update_config({"doh_snapshot": saved, "doh_pending": True})
-        ips, template = DOH_PROVIDERS[provider]
-        try:
-            _ps_checked(_doh_register_script(ips, template), "Не удалось зарегистрировать DoH")
-            _dns_apply(current, ips)
-            update_config({"doh_enabled": True, "doh_provider": provider, "doh_pending": False})
-        except Exception as exc:
-            try:
-                _dns_apply(current)
-                update_config({"doh_pending": False}, remove=(() if cfg.get("doh_enabled") else ("doh_snapshot",)))
-            except Exception as rollback:
-                raise RuntimeError(f"{exc}; откат DNS не завершён: {rollback}. Снимок сохранён.") from exc
-            raise
-        return True
+    return _core_doh.doh_enable(
+        provider, load_config=load_config, update_config=update_config,
+        snapshot_fn=_dns_snapshot, ps_checked_fn=_ps_checked, apply_fn=_dns_apply,
+    )
 
 
 def doh_disable(legacy_mode=None):
-    with _doh_lock:
-        cfg = load_config()
-        saved = cfg.get("doh_snapshot")
-        if not saved and legacy_mode in ("automatic", "static"):
-            previous = _doh_previous(cfg.get("doh_prev"))
-            current = _dns_snapshot()
-            if not previous or any(index not in current for index in previous):
-                raise RuntimeError("Адаптеры старого снимка отсутствуют; восстановите DNS в Windows")
-            saved = {index: {**current[index], "servers": servers,
-                             "automatic": legacy_mode == "automatic" or not servers}
-                     for index, servers in previous.items()}
-            update_config({"doh_snapshot": saved})
-        if saved:
-            _validate_dns_snapshot(saved)
-            update_config({"doh_pending": True})
-            skipped = _dns_apply(saved)
-            update_config({"doh_enabled": False, "doh_pending": False}, remove=("doh_snapshot", "doh_prev"))
-            # True при полном восстановлении; иначе число пропущенных адаптеров
-            return skipped or True
-        # Old snapshots do not record DHCP/static mode. Do not guess and corrupt it.
-        raise RuntimeError("Нет полного снимка исходного DNS. Восстановите DNS в Windows вручную; сохранённые адреса оставлены в настройках.")
+    return _core_doh.doh_disable(
+        legacy_mode, load_config=load_config, update_config=update_config,
+        snapshot_fn=_dns_snapshot, apply_fn=_dns_apply,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -2140,9 +1910,8 @@ def _read_exclude_user():
     if not os.path.exists(LIST_EXCLUDE_USER):
         return []
     try:
-        return [ln.strip() for ln in
-                open(LIST_EXCLUDE_USER, encoding="utf-8", errors="replace")
-                .read().splitlines() if ln.strip()]
+        with open(LIST_EXCLUDE_USER, encoding="utf-8", errors="replace") as f:
+            return [ln.strip() for ln in f.read().splitlines() if ln.strip()]
     except Exception:
         return []
 
@@ -2193,16 +1962,17 @@ def defender_exclusion_exists(path=None):
 
 
 def add_defender_exclusion(path=None):
-    """Добавить папку и winws.exe в исключения Windows Defender (-> (ok, msg))."""
+    """Добавить папку, winws2.exe и winws.exe в исключения Windows Defender (-> (ok, msg))."""
     path = (path or BASE).replace("'", "''")
     try:
         out = _ps(
             "try{"
             f"Add-MpPreference -ExclusionPath '{path}' -ErrorAction Stop;"
-            f"Add-MpPreference -ExclusionProcess 'winws.exe' -ErrorAction SilentlyContinue;"
+            "Add-MpPreference -ExclusionProcess 'winws2.exe' -ErrorAction SilentlyContinue;"
+            "Add-MpPreference -ExclusionProcess 'winws.exe' -ErrorAction SilentlyContinue;"
             "'OK'}catch{'FAIL:'+$_.Exception.Message}").stdout.strip()
         if out.startswith("OK"):
-            return True, "папка и winws.exe добавлены в исключения Defender"
+            return True, "папка, winws2.exe и winws.exe добавлены в исключения Defender"
         return False, out.replace("FAIL:", "") or "не удалось (Defender отключён?)"
     except Exception as e:
         return False, str(e)
@@ -2212,6 +1982,7 @@ def remove_defender_exclusion(path=None):
     path = (path or BASE).replace("'", "''")
     try:
         _ps(f"Remove-MpPreference -ExclusionPath '{path}' -ErrorAction SilentlyContinue;"
+            "Remove-MpPreference -ExclusionProcess 'winws2.exe' -ErrorAction SilentlyContinue;"
             "Remove-MpPreference -ExclusionProcess 'winws.exe' -ErrorAction SilentlyContinue")
         return True
     except Exception:

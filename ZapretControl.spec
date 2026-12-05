@@ -29,8 +29,10 @@ for folder in ("bin", "lists", "lua"):
 for name in ("LICENSE", "upstream-versions.json"):
     datas.append((os.path.join(ROOT, name), "."))
 datas.append((os.path.join(ROOT, "tgproxy", "LICENSE"), "licenses/tgproxy"))
-for name in ("RELEASE-2.47.1.md", "RELEASE-2.47.0.md", "RELEASE-2.46.0.md", "RELEASE-2.45.0.md", "RELEASE-2.44.0.md", "VALIDATION-2.44.0.md", "PONYTAIL-REVIEW-2.44.0.md"):
-    datas.append((os.path.join(ROOT, "docs", name), "release-notes"))
+for name in ("RELEASE-2.47.2.md", "RELEASE-2.47.1.md", "RELEASE-2.47.0.md"):
+    _note = os.path.join(ROOT, "docs", name)
+    if os.path.exists(_note):
+        datas.append((_note, "release-notes"))
 
 # декларативные пресеты (единственный источник стратегий)
 if os.path.exists(os.path.join(ROOT, "presets.json")):
@@ -62,8 +64,12 @@ a = Analysis(
     binaries=ctk_binaries + pil_binaries + pystray_binaries + crypto_binaries,
     datas=datas,
     hiddenimports=(ctk_hidden + pil_hidden + pystray_hidden + crypto_hidden
-                   + ["darkdetect", "zapret_core",
+                   + ["darkdetect", "zapret_core", "zapret_network",
+                      "zapret_watchdog", "zapret_measurements",
+                      "zapret_runtime", "zapret_search",
                       "cryptography.hazmat.primitives.ciphers"]
+                   + collect_submodules("core")
+                   + collect_submodules("ui")
                    + collect_submodules("tgproxy")),
     hookspath=[], runtime_hooks=[], excludes=[], noarchive=False,
 )

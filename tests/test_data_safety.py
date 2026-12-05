@@ -48,6 +48,7 @@ def test_transaction_rolls_back_second_file_failure(files, monkeypatch):
 def test_broken_config_preserved_and_permission_errors_propagate(files, monkeypatch):
     Path(zc.CONFIG_FILE).write_bytes(b"{broken")
     assert zc.load_config() == {}
+    assert zc.load_config() == {}
     backups = list(files.glob("*.broken"))
     assert len(backups) == 1 and backups[0].read_bytes() == b"{broken"
     import builtins

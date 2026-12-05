@@ -1,0 +1,4 @@
+extend-include = ["*.pyw"]
+
+[lint]
+select = ["E9", "F", "B006", "B007", "B011", "B023", "W291", "W293"]

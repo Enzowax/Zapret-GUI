@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -98,7 +99,42 @@ def test_service_uses_argument_list_and_checks_start(monkeypatch):
     assert create[4] == subprocess.list2cmdline([zc.LEGACY_WINWS] + zc.build_args_str('--hostlist="C:\\a & b\\list.txt"', 'off'))
     assert not any(call[:2] == ["taskkill", "/IM"] for call in calls)
     monkeypatch.setattr(zc, "service_running", lambda: False)
+    monkeypatch.setattr(zc.time, "sleep", lambda _: None)
+    calls.clear()
     assert zc.install_service("general", "--new", "off")[0] is False
+    assert not any(cmd[0] == "reg" for cmd in calls)
+    states = iter((False, False, True))
+    monkeypatch.setattr(zc, "service_running", lambda: next(states))
+    assert zc.install_service("general", "--new", "off")[0]
+    assert calls[-1][:2] == ["reg", "add"]
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_elevation_preserves_arguments(monkeypatch, frozen):
+    argv = [str(ROOT / "app with spaces.pyw"), "--autostart", "argument with spaces"]
+    monkeypatch.setattr(zc.sys, "argv", argv)
+    monkeypatch.setattr(zc.sys, "frozen", frozen, raising=False)
+    calls = []
+    shell = SimpleNamespace(ShellExecuteW=lambda *args: calls.append(args) or 42)
+    monkeypatch.setattr(zc.ctypes, "windll", SimpleNamespace(shell32=shell), raising=False)
+    assert zc.relaunch_as_admin() == 42
+    assert calls[0][3] == subprocess.list2cmdline(argv[1:] if frozen else argv)
+
+
+@pytest.mark.skipif(zc.sys.platform != "win32", reason="Windows named mutex")
+def test_single_instance_can_restart_after_duplicate_exits():
+    import ctypes
+    import uuid
+    name = "ZapretGuiTest_" + uuid.uuid4().hex
+    first = zc.acquire_single_instance(name)
+    assert first
+    try:
+        assert zc.acquire_single_instance(name) is None
+    finally:
+        assert ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(first))
+    second = zc.acquire_single_instance(name)
+    assert second
+    assert ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(second))
 
 
 def test_service_create_failure_does_not_claim_success(monkeypatch):
@@ -142,6 +178,17 @@ def test_stop_all_winws_terminates_every_matching_process(monkeypatch):
 
     assert zc.stop_all_winws() == "Все процессы winws.exe и winws2.exe остановлены."
     assert calls == [["taskkill", "/IM", "winws.exe", "/IM", "winws2.exe", "/F"]]
+
+
+def test_engine_inventory_distinguishes_versions_and_query_failure(monkeypatch):
+    result = SimpleNamespace(returncode=0, stdout='"WINWS2.EXE","42"\n"winws.exe","87"\n"winws-helper.exe","1"')
+    monkeypatch.setattr(zc, "run_hidden", lambda cmd: result)
+    assert zc.running_engines() == ["winws.exe", "winws2.exe"]
+    result.returncode = 1
+    monkeypatch.setattr(zc, "is_admin", lambda: True)
+    monkeypatch.setattr(zc, "remove_windivert", lambda: pytest.fail("unknown engine state"))
+    with pytest.raises(OSError):
+        zc.apply_fix("reset_windivert")
 
 
 def test_stop_all_winws_reports_absence_after_taskkill(monkeypatch):
@@ -202,8 +249,26 @@ def test_upstream_files_match_recorded_hashes_and_presets_resolve():
                 assert "%" not in arg, (preset["name"], arg)
                 if "=" in arg:
                     value = arg.split("=", 1)[1].removeprefix("@")
+                    if arg.startswith("--blob=") and ":@" in value:
+                        value = value.split(":@", 1)[1]
                     if str(ROOT) in value:
                         assert Path(value).is_file(), (preset["name"], arg)
+
+
+def test_native_blob_declarations_match_strategy_and_legacy_resources():
+    legacy = dict(re.findall(r'^\s*(\w+)\s*=\s*"([^"]+\.bin)"',
+                             (ROOT / "lua/blobs.lua").read_text(encoding="utf-8"), re.M))
+    trusted = json.loads((ROOT / "upstream-versions.json").read_bytes())["zapret"]["preset_sha256"]
+    for row in json.loads((ROOT / "presets.json").read_bytes())["presets"]:
+        raw = row["args"]
+        declarations = re.findall(r'--blob=(\w+):@"%BIN%([^"]+)"', raw)
+        used = set(re.findall(r':(?:blob|seqovl_pattern|pattern)=([^: ]+)', raw))
+        external = used - {"fake_default_tls", "zero4", "zero256"}
+        assert sorted(declarations) == sorted((name, legacy[name]) for name in external)
+        block = " ".join(f'--blob={name}:@"%BIN%{file}"' for name, file in declarations)
+        previous = raw.replace(block, '--lua-init=@"%LUA%blobs.lua"')
+        for strategy in (raw, previous):
+            assert hashlib.sha256(strategy.encode()).hexdigest() in trusted
 
 
 def test_v2_presets_use_bundled_lua_and_legacy_args_keep_their_engine(monkeypatch):

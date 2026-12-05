@@ -22,101 +22,41 @@ import customtkinter as ctk
 
 import zapret_core as zc
 from zapret_runtime import RuntimeController, Superseded
+from zapret_watchdog import HealthEpisode
 from zapret_search import run_search
 from types import GeneratorType
 
-try:
-    import pystray
-    from PIL import Image, ImageDraw
-    _TRAY_OK = True
-except Exception:
-    _TRAY_OK = False
+from ui.state import compute_action_availability
+from ui.theme import (
+    APPEARANCE, BORDER, BTN_HOVER, CARD_BG, CARD_HOVER, FIELD_BG, FONT,
+    FONT_DISPLAY, GREEN, MENU_BTN_HOVER_LIGHT, MENU_BTN_LIGHT, MUTED,
+    ON_ACCENT, RED, SIDEBAR_BG, SWITCH_BORDER, SWITCH_KNOB,
+    SWITCH_KNOB_HOVER, SWITCH_OFF, TEXT, WIN_BG, YELLOW,
+    AccentRegistry, compute_accent_colors, pick_color as _pick,
+)
+from ui.tray import TRAY_AVAILABLE as _TRAY_OK, TrayController, make_tray_image as _make_tray_img
+from ui.pages import auto as _page_auto
+from ui.pages import control as _page_control
+from ui.pages import diag as _page_diag
+from ui.pages import log as _page_log
+from ui.pages import settings as _page_settings
+from ui.pages import sites as _page_sites
+from ui.pages import tgws as _page_tgws
 
 
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
 
-# Поверхности и границы в духе Windows 11; пары (светлая, тёмная).
-WIN_BG = ("#f3f3f3", "#202020")
-SIDEBAR_BG = ("#eeeeee", "#191919")
-CARD_BG = ("#ffffff", "#2b2b2b")
-CARD_HOVER = ("#f5f5f5", "#333333")
-BTN_HOVER = ("#eaeaea", "#3b3b3b")
-BORDER = ("#e5e5e5", "#383838")
-SWITCH_OFF = ("#8a8a8a", "#646464")
-SWITCH_KNOB = ("#ffffff", "#ffffff")
-SWITCH_KNOB_HOVER = ("#f5f5f5", "#eeeeee")
-SWITCH_BORDER = ("#8a8a8a", "#646464")
-FIELD_BG = ("#fafafa", "#242424")
-LOG_BG = ("#ffffff", "#242424")
-LOG_FG = ("#252525", "#ededed")
-TEXT = ("#202020", "#f5f5f5")
-MUTED = ("#626262", "#b4b4b4")
-MENU_BTN_LIGHT = "#f0f0f0"
-MENU_BTN_HOVER_LIGHT = "#e6e6e6"
-
-ON_ACCENT = "#ffffff"                  # текст/иконки поверх акцентной заливки
 ACCENT = "#0e7c75"                     # текущий акцент (для активного режима)
 ACCENT_HOVER = "#0b645e"
 SEG_SEL = "#9ad6cf"                    # фон выбранного сегмента (для активного режима)
 SEG_SEL_HOVER = "#8accc4"
 
-# Темы оформления: для КАЖДОЙ — свой акцент под светлую и под тёмную тему.
-# На ярком белом фоне нужны насыщеннее/темнее (чтобы белый текст читался и цвет
-# не выцветал), на тёмном — светлее/ярче. dark-варианты = прежние удачные.
-# dark-варианты = прежние (не трогаем — в тёмной теме они удачные),
-# light-варианты подобраны заново под яркий белый фон.
-#            (светлая: basic, hover)      (тёмная: basic, hover — как было)
-THEMES = {
-    "Сигнальная": (("#0f766e", "#0c5f58"), ("#0e7c75", "#0b645e")),
-    "Синяя":      (("#005fb8", "#00549f"), ("#005fb8", "#006acb")),
-    "Индиго":     (("#4f46e5", "#4338ca"), ("#5a5cf0", "#4a4cdb")),
-    "Зелёная":    (("#15803d", "#166534"), ("#1f9e57", "#1a8849")),
-    "Янтарная":   (("#b45309", "#92400e"), ("#c98a14", "#b0780f")),
-    "Розовая":    (("#be185d", "#9d174d"), ("#d94f8f", "#c2417e")),
-}
-APPEARANCE = {"Тёмная": "dark", "Светлая": "light", "Системная": "system"}
-
-GREEN = ("#107c10", "#6ccb5f")
-RED = ("#c42b1c", "#ff99a4")
-YELLOW = ("#8a5200", "#fce100")
-FONT = "Segoe UI"
-FONT_DISPLAY = "Segoe UI Semibold"     # заголовки/секции — характерный вес
-FONT_MONO = "Consolas"                 # данные/журнал
-
-
-def _pick(c):
-    """Вернуть одиночный цвет из пары (светлая, тёмная) по текущему режиму ctk."""
-    if isinstance(c, (tuple, list)):
-        return c[1] if ctk.get_appearance_mode() == "Dark" else c[0]
-    return c
-
-
-def _lighten(hexc, amt):
-    """Смешать цвет с белым на долю amt (0..1) — для светлого оттенка акцента."""
-    h = hexc.lstrip("#")
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    r = int(r + (255 - r) * amt)
-    g = int(g + (255 - g) * amt)
-    b = int(b + (255 - b) * amt)
-    return f"#{r:02x}{g:02x}{b:02x}"
-
 
 def _apply_accent(name):
-    """Обновить глобальные ACCENT/ACCENT_HOVER/SEG_SEL под ТЕКУЩИЙ режим
-    (светлый/тёмный): у каждой темы свой акцент под каждый режим. Значения —
-    одиночные цвета для активного режима; интерфейс пересобирается при смене
-    режима/акцента, поэтому пересчёт здесь всегда актуален."""
+    """Обновить глобальные ACCENT/ACCENT_HOVER/SEG_SEL под ТЕКУЩИЙ режим."""
     global ACCENT, ACCENT_HOVER, SEG_SEL, SEG_SEL_HOVER
-    light_pair, dark_pair = THEMES.get(name, THEMES["Сигнальная"])
-    light_mode = ctk.get_appearance_mode() == "Light"
-    ACCENT, ACCENT_HOVER = light_pair if light_mode else dark_pair
-    if light_mode:
-        # выбранный сегмент — бледный тон акцента (тёмный текст на нём читается)
-        SEG_SEL = _lighten(ACCENT, 0.74)
-        SEG_SEL_HOVER = _lighten(ACCENT, 0.64)
-    else:
-        SEG_SEL, SEG_SEL_HOVER = ACCENT, ACCENT_HOVER
+    ACCENT, ACCENT_HOVER, SEG_SEL, SEG_SEL_HOVER = compute_accent_colors(name)
 
 
 APP_NAME = "Zapret GUI"
@@ -153,7 +93,14 @@ class ZapretApp(ctk.CTk):
         self._log_dirty = False
         self._page_jobs = {}
         self._start_busy = False
+        self._svc_busy = False
         self._recovery_busy = False
+        self._cached_svc_running = False
+        self._tray_images = None
+        self._tray_running_state = None
+        self._tg_ui_lock = threading.Lock()
+        self._theme_registry = AccentRegistry()
+        self._sites_draft = None
         self._health_snapshot = {}
         self._health_state = "Не проверено"
         self.log_queue = queue.Queue()
@@ -271,8 +218,10 @@ class ZapretApp(ctk.CTk):
         ttl.pack(side="left", padx=(10, 0))
         ctk.CTkLabel(ttl, text="Zapret GUI", font=(FONT_DISPLAY, 18),
                      text_color=TEXT, anchor="w").pack(anchor="w")
-        ctk.CTkLabel(ttl, text="Контроль подключения", font=(FONT, 11),
-                     text_color=ACCENT, anchor="w").pack(anchor="w")
+        sub_lbl = ctk.CTkLabel(ttl, text="Контроль подключения", font=(FONT, 11),
+                               text_color=ACCENT, anchor="w")
+        sub_lbl.pack(anchor="w")
+        self._theme_registry.register(sub_lbl, "accent_text")
 
         simple = self._simple_mode()
         nav = ([("control", "Главная"), ("sites", "Свои сайты"),
@@ -427,20 +376,26 @@ class ZapretApp(ctk.CTk):
         return f
 
     def _btn(self, parent, text, command, accent=False, width=150):
-        return ctk.CTkButton(
+        btn = ctk.CTkButton(
             parent, text=text, command=command, width=width, height=36,
             corner_radius=6, font=(FONT, 13),
             border_width=0 if accent else 1, border_color=BORDER,
             fg_color=ACCENT if accent else CARD_HOVER,
             hover_color=ACCENT_HOVER if accent else BTN_HOVER,
             text_color="#ffffff" if accent else TEXT)
+        if accent and hasattr(self, "_theme_registry"):
+            self._theme_registry.register(btn, "accent_btn")
+        return btn
 
     def _switch(self, parent, command=None):
-        return ctk.CTkSwitch(parent, text="", command=command,
-                             progress_color=ACCENT, fg_color=SWITCH_OFF,
-                             button_color=SWITCH_KNOB,
-                             button_hover_color=SWITCH_KNOB_HOVER,
-                             border_width=2, border_color=SWITCH_BORDER)
+        sw = ctk.CTkSwitch(parent, text="", command=command,
+                           progress_color=ACCENT, fg_color=SWITCH_OFF,
+                           button_color=SWITCH_KNOB,
+                           button_hover_color=SWITCH_KNOB_HOVER,
+                           border_width=2, border_color=SWITCH_BORDER)
+        if hasattr(self, "_theme_registry"):
+            self._theme_registry.register(sw, "switch")
+        return sw
 
     def _cfg_switch(self, parent, key, default=False, on_msg=None, off_msg=None):
         """Тумблер, привязанный к булеву ключу конфига: сам сохраняет значение
@@ -460,23 +415,29 @@ class ZapretApp(ctk.CTk):
         return sw
 
     def _seg(self, parent, values, command=None, variable=None):
-        return ctk.CTkSegmentedButton(
+        seg = ctk.CTkSegmentedButton(
             parent, values=values, command=command, variable=variable,
             font=(FONT, 12), text_color=TEXT, selected_color=SEG_SEL,
             selected_hover_color=SEG_SEL_HOVER, fg_color=FIELD_BG,
             unselected_color=FIELD_BG, unselected_hover_color=BTN_HOVER)
+        if hasattr(self, "_theme_registry"):
+            self._theme_registry.register(seg, "seg")
+        return seg
 
     def _menu(self, parent, values, variable, command, width=160):
         # button_color: (светлая=нейтральный серый, тёмная=акцент). Стрелка
         # рисуется цветом text_color=TEXT — на нейтральном сером она чёткая, а на
         # синей акцентной кнопке в светлой теме выглядела «сломанной».
-        return ctk.CTkOptionMenu(
+        menu = ctk.CTkOptionMenu(
             parent, values=values, variable=variable, command=command,
             width=width, height=36, font=(FONT, 13), corner_radius=8,
             fg_color=FIELD_BG, text_color=TEXT, dropdown_fg_color=CARD_BG,
             dropdown_text_color=TEXT,
             button_color=(MENU_BTN_LIGHT, ACCENT),
             button_hover_color=(MENU_BTN_HOVER_LIGHT, ACCENT_HOVER))
+        if hasattr(self, "_theme_registry"):
+            self._theme_registry.register(menu, "menu")
+        return menu
 
     def _bg(self, fn):
         """Запустить функцию в фоновом daemon-потоке (обёртка для читаемости)."""
@@ -516,17 +477,36 @@ class ZapretApp(ctk.CTk):
         except Exception:
             pass
 
+    def _widget_alive(self, attr):
+        """Вернуть виджет по имени атрибута, только если он ещё не уничтожен."""
+        w = getattr(self, attr, None)
+        if w is None:
+            return None
+        exists = getattr(w, "winfo_exists", None)
+        if callable(exists):
+            try:
+                res = exists()
+                if res is False or res == 0:
+                    return None
+            except Exception:
+                return None
+        return w
+
     def _cfgw(self, attr, **kw):
         """Настроить виджет по имени атрибута, если он существует и жив.
         Нужно, потому что в простом режиме часть страниц (и их виджетов)
         не строится, а фоновые обновления статуса общие для обоих режимов."""
-        w = getattr(self, attr, None)
+        w = self._widget_alive(attr)
         if w is None:
             return
         try:
             w.configure(**kw)
         except Exception:
             pass
+
+    def _cached_bypass_running(self):
+        """Неблокирующая проверка для UI/трея: свой процесс + кэш статуса службы."""
+        return bool(self.proc and self.proc.poll() is None) or bool(getattr(self, "_cached_svc_running", False))
 
     # -- общие блоки страниц ------------------------------------------------ #
     def _init_strategy_var(self):
@@ -544,200 +524,30 @@ class ZapretApp(ctk.CTk):
         return names
 
     def _build_dashboard(self, p, big=False):
-        card = self._card(p)
-        card.grid_columnconfigure(0, weight=1)
-        card.grid_columnconfigure(1, weight=0)
-        top = ctk.CTkFrame(card, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="ew", padx=24, pady=(24, 20))
-        top.grid_columnconfigure(1, weight=1)
-        self.ctl_dot = ctk.CTkLabel(top, text="●", width=48, height=48,
-                                    corner_radius=12, fg_color=FIELD_BG,
-                                    font=(FONT, 26), text_color=MUTED)
-        self.ctl_dot.grid(row=0, column=0, rowspan=2, padx=(0, 16))
-        self.ctl_status_title = ctk.CTkLabel(top, text="Проверка подключения…",
-                                             font=(FONT_DISPLAY, 24), text_color=TEXT,
-                                             anchor="w")
-        self.ctl_status_title.grid(row=0, column=1, sticky="w")
-        self.ctl_status_sub = ctk.CTkLabel(top, text="", font=(FONT, 12),
-                                           text_color=MUTED, anchor="w", justify="left",
-                                           wraplength=500)
-        self.ctl_status_sub.grid(row=1, column=1, sticky="w", pady=(5, 0))
-        actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 24))
-        self.btn_start = self._btn(actions, "Запустить обход", self.on_start,
-                                   accent=True, width=180)
-        self.btn_start.configure(height=42)
-        self.btn_start.pack(side="left")
-        self.btn_stop = self._btn(actions, "Остановить", self.on_stop, width=130)
-        self.btn_stop.configure(height=42)
-        self.btn_stop.pack(side="left", padx=10)
-        self.health_summary_lbl = ctk.CTkLabel(actions, text=self._health_summary,
-                                                font=(FONT, 11), text_color=MUTED, anchor="e")
-        self.health_summary_lbl.pack(side="right")
-        self.btn_health_check = self._btn(actions, "Проверить связь", self.on_health_check, width=140)
-        self.btn_health_check.pack(side="right", padx=(0, 12))
-        ctk.CTkFrame(card, height=1, fg_color=BORDER).grid(row=2, column=0, sticky="ew")
-        health = ctk.CTkFrame(card, fg_color="transparent")
-        health.grid(row=3, column=0, sticky="ew", padx=16, pady=16)
-        health.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="health")
-        self.health_widgets = {}
-        for col, (key, label) in enumerate((("discord", "Discord"), ("youtube", "YouTube"),
-                                             ("google", "Google"), ("telegram", "Telegram"))):
-            cell = ctk.CTkFrame(health, fg_color=FIELD_BG, corner_radius=8)
-            cell.grid(row=0, column=col, sticky="nsew", padx=4)
-            ctk.CTkLabel(cell, text=label, font=(FONT, 12), text_color=MUTED,
-                         anchor="w").pack(fill="x", padx=12, pady=(10, 2))
-            values = ctk.CTkFrame(cell, fg_color="transparent")
-            values.pack(fill="x", padx=12, pady=(0, 10))
-            dot = ctk.CTkLabel(values, text="●", font=(FONT, 12), width=14, text_color=MUTED)
-            dot.pack(side="left", padx=(0, 5))
-            value = ctk.CTkLabel(values, text="Не проверено", font=(FONT_DISPLAY, 13), text_color=TEXT)
-            value.pack(side="left")
-            if key == "telegram":
-                self.dash_proxy_dot, self.dash_proxy_lbl = dot, value
-            else:
-                self.health_widgets[key] = (dot, value, label)
-        self._render_health()
-        ctk.CTkLabel(card, text="Задержка TLS-соединения с сайтом; не задержка голосового чата.",
-                     font=(FONT, 11), text_color=MUTED).grid(row=4, column=0, sticky="w", padx=24, pady=(0, 12))
+        _page_control.build_dashboard(self, p, big=big)
 
     def _add_games_excl_card(self, parent):
-        """Карточка «Не трогать Steam / Dota 2» с тумблером (общая для полной
-        страницы «Свои сайты» и простого режима)."""
-        c = self._card_row(parent, "🎮", "Не трогать Steam / Dota 2",
-                           "Включите, если при обходе в Dota 2 не грузятся гайды/"
-                           "сборки/гильдия (контент Steam идёт через те же сети, "
-                           "что и обход). Касается и других игр Steam.")
-        self.games_excl_switch = self._switch(c, self._on_games_excl_toggle)
-        self.games_excl_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20),
-                                    pady=12, sticky="e")
-        if zc.game_exclusions_present():
-            self.games_excl_switch.select()
+        _page_sites.add_games_excl_card(self, parent)
 
     def _add_sites_editor(self, parent, height=300):
-        """Редактор своих доменов: поле + подсказка + кнопки + счётчик (общий
-        для полной страницы и простого режима)."""
-        c = self._card(parent)
-        self.sites_box = ctk.CTkTextbox(c, height=height, font=("Consolas", 13),
-                                        fg_color=LOG_BG, text_color=LOG_FG,
-                                        border_width=0, wrap="none")
-        self.sites_box.pack(fill="both", expand=True, padx=12, pady=(12, 6))
-        self._enable_clipboard(self.sites_box)
-        ctk.CTkLabel(c, text="По одному сайту в строке (например, rutracker.org). "
-                     "Можно вставлять и ссылки целиком — лишнее уберётся, www. и "
-                     "дубли отбросятся.", font=(FONT, 11), text_color=MUTED,
-                     anchor="w", justify="left", wraplength=720).pack(
-            fill="x", padx=14, pady=(0, 8))
-
-        c = self._card(parent)
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=0, columnspan=3, padx=12, pady=12, sticky="w")
-        self._btn(box, "💾  Сохранить и применить", self.on_sites_save,
-                  accent=True, width=220).pack(side="left", padx=4)
-        self._btn(box, "Сбросить изменения", self._sites_load, width=170).pack(
-            side="left", padx=4)
-        self.sites_count = ctk.CTkLabel(box, text="", font=(FONT, 12),
-                                        text_color=MUTED)
-        self.sites_count.pack(side="left", padx=14)
-        self._sites_load()
+        _page_sites.add_sites_editor(self, parent, height=height)
 
     # -- страница: Главная (простой режим) --------------------------------- #
     def _build_simple_page(self):
-        p = self._page()
-        self._title(p, "Главная", "Подключение, доступность сервисов и быстрые действия.")
-        self._init_strategy_var()
-        self._build_dashboard(p, big=True)
-        self._section(p, "Быстрые действия")
-        c = self._card(p)
-        c.grid_columnconfigure(0, weight=1)
-        c.grid_columnconfigure(1, weight=0)
-        ctk.CTkLabel(c, text="Telegram", font=(FONT_DISPLAY, 17), text_color=TEXT,
-                     anchor="w").grid(row=0, column=0, sticky="w", padx=24, pady=(20, 4))
-        ctk.CTkLabel(c, text="Подключите встроенный прокси для сообщений, фото и видео.",
-                     font=(FONT, 12), text_color=MUTED, anchor="w", justify="left",
-                     wraplength=520).grid(row=1, column=0, sticky="w", padx=24)
-        actions = ctk.CTkFrame(c, fg_color="transparent")
-        actions.grid(row=2, column=0, sticky="w", padx=24, pady=(16, 20))
-        self._btn(actions, "Открыть прокси в Telegram", self.on_tg_open, accent=True,
-                  width=190).pack(side="left")
-        self._btn(actions, "Скопировать ссылку", self.on_tg_copy, width=180).pack(side="left", padx=10)
-        c = self._card(p)
-        c.grid_columnconfigure(0, weight=1)
-        c.grid_columnconfigure(1, weight=0)
-        ctk.CTkLabel(c, text="Не получается подключиться?", font=(FONT_DISPLAY, 17),
-                     text_color=TEXT, anchor="w").grid(row=0, column=0, sticky="w",
-                                                      padx=24, pady=(20, 4))
-        ctk.CTkLabel(c, text="Авто-поиск проверит стратегии и включит лучшую из найденных.",
-                     font=(FONT, 12), text_color=MUTED, anchor="w", justify="left",
-                     wraplength=520).grid(row=1, column=0, sticky="w", padx=24)
-        actions = ctk.CTkFrame(c, fg_color="transparent")
-        actions.grid(row=2, column=0, sticky="ew", padx=24, pady=(16, 20))
-        self.simple_fix_btn = self._btn(actions, "Подобрать настройку", self.on_simple_fix, width=190)
-        self.simple_fix_btn.pack(side="left")
-        self._btn(actions, "Отчёт для поддержки", self.on_support_bundle, width=180).pack(side="left", padx=10)
-        self.simple_fix_lbl = ctk.CTkLabel(c, text="", font=(FONT, 12), text_color=MUTED,
-                                          anchor="w", wraplength=520)
-        self.simple_fix_lbl.grid(row=3, column=0, sticky="w", padx=24, pady=(0, 8))
-        return p
+        return _page_control.build_simple_page(self)
 
     def _build_simple_settings_page(self):
-        p = self._page()
-        self._title(p, "Настройки",
-                    "Оформление, запуск с Windows и обновления. Больше параметров — "
-                    "в полном режиме (переключатель внизу слева).")
-
-        self._section(p, "Оформление")
-        c = self._card_row(p, "🌗", "Тема", "Тёмная / светлая / системная")
-        self.appearance_var = ctk.StringVar(
-            value={v: k for k, v in APPEARANCE.items()}.get(
-                self.cfg.get("appearance", "light"), "Тёмная"))
-        self._seg(c, list(APPEARANCE.keys()), command=self._on_appearance_change,
-                  variable=self.appearance_var).grid(
-            row=0, column=2, rowspan=2, padx=14, pady=12)
-
-        c = self._card_row(p, "🎨", "Акцентный цвет", "Цвет кнопок и выделения")
-        self.theme_var = ctk.StringVar(
-            value=self.cfg.get("accent_name") if self.cfg.get("accent_name") in THEMES
-            else "Синяя")
-        self._menu(c, list(THEMES.keys()), self.theme_var, self._on_theme_change).grid(
-            row=0, column=2, rowspan=2, padx=14, pady=12)
-
-        self._section(p, "Запуск с Windows")
-        c = self._card_row(p, "🚀", "Запускаться вместе с Windows",
-                           "Приложение, обход и Telegram-прокси включатся сами "
-                           "при входе в систему")
-        self.full_autostart_switch = self._switch(c, self._on_full_autostart_toggle)
-        self.full_autostart_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20),
-                                        pady=12, sticky="e")
-        self._sync_autostart_switch()
-
-        self._section(p, "Обновления")
-        c = self._card_row(p, "⬆", f"Версия {zc.APP_VERSION}",
-                           "Проверить и установить новую версию с GitHub")
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        self.upd_label = ctk.CTkLabel(box, text="", font=(FONT, 11), text_color=MUTED)
-        self.upd_label.pack(side="left", padx=(0, 8))
-        self._btn(box, "Проверить", self.on_check_update, accent=True,
-                  width=120).pack(side="left", padx=4)
-
-        self._section(p, "Антивирус")
-        c = self._card_row(p, "🛡", "Windows Defender",
-                           "Добавить папку в исключения — меньше ложных срабатываний AV")
-        self._btn(c, "Добавить в исключения", self.on_add_defender_exclusion,
-                  accent=True, width=200).grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        return p
+        return _page_settings.build_simple_settings_page(self)
 
     def on_simple_fix(self):
         """«Подобрать и включить» простого режима: авто-поиск с автоприменением
         лучшей стратегии; страница поиска при этом остаётся скрытой."""
         if self.auto_running:
             return
-        self._auto_autoapply = True
         self._ensure_page("auto")
         self._cfgw("simple_fix_btn", state="disabled")
         self._cfgw("simple_fix_lbl", text="подбираю…")
-        self.on_auto_start()
+        self.on_auto_start(autoapply=True)
         if not self.auto_running:        # поиск не стартовал (нет пресетов и т.п.)
             self._cfgw("simple_fix_btn", state="normal")
             self._cfgw("simple_fix_lbl", text="")
@@ -816,152 +626,18 @@ class ZapretApp(ctk.CTk):
 
     # -- страница: Управление --------------------------------------------- #
     def _build_control_page(self):
-        p = self._page()
-        self._title(p, "Управление Zapret",
-                    "Выберите пресет и запустите обход. Пресеты хранятся в "
-                    "presets.json. Тонкая настройка — в разделе «Настройки».")
-
-        # --- плитка-дашборд: статус + здоровье + Старт/Стоп (сигнатура) ---
-        self._section(p, "Состояние")
-        self._build_dashboard(p)
-
-        self._section(p, "Пресет обхода блокировок")
-        c = self._card_row(p, "⭐", "Текущий пресет", "Выберите стратегию обхода")
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        names = self._init_strategy_var()
-        self.strategy_menu = self._menu(box, names or ["—"], self.strategy_var,
-                                        self._on_strategy_pick, width=290)
-        self.strategy_menu.pack(side="left", padx=4)
-        self._btn(box, "Аргументы", self.show_args, width=110).pack(side="left", padx=4)
-        self.preset_hint = ctk.CTkLabel(c, text="", font=(FONT, 11), text_color=MUTED,
-                                        anchor="w")
-        self.preset_hint.grid(row=2, column=1, sticky="w", padx=(20, 16), pady=(0, 14))
-        self._update_preset_hint()
-
-        self._section(p, "Автозапуск при старте Windows (служба)")
-        c = self._card_row(p, "🔁", "Служба zapret",
-                           "Обход стартует автоматически при включении ПК")
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        self.svc_label = ctk.CTkLabel(box, text="…", font=(FONT, 12), text_color=MUTED)
-        self.svc_label.pack(side="left", padx=(0, 10))
-        self._btn(box, "Установить", self.on_install_service, accent=True,
-                  width=120).pack(side="left", padx=4)
-        self._btn(box, "Удалить", self.on_remove_service, width=110).pack(side="left", padx=4)
-
-        self._section(p, "Параметры обхода")
-        c = self._card_row(p, "▶", "YouTube WS",
-                           "Профиль загрузки видео. Применяется при следующем запуске пресета.")
-        self.youtube_ws_var = ctk.StringVar(value=self.cfg.get("youtube_ws", "ws-disorder"))
-        self._menu(c, list(zc.YOUTUBE_WS), self.youtube_ws_var, self._on_youtube_ws).grid(
-            row=0, column=2, rowspan=2, padx=14, pady=12)
-        c = self._card_row(p, "🎮", "Игровой фильтр", "Расширяет диапазон портов для игр")
-        self.game_seg = self._seg(c, ["Выкл", "TCP+UDP", "TCP", "UDP"],
-                                  command=self._on_game_seg)
-        self.game_seg.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        self.game_seg.set({"off": "Выкл", "all": "TCP+UDP", "tcp": "TCP",
-                           "udp": "UDP"}[zc.get_game_mode()])
-
-        c = self._card_row(p, "🔢", "Порты игрового фильтра",
-                           "TCP и UDP порты через запятую, например 1024-1934,1936-65535")
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        gf_tcp, gf_udp = zc.get_game_ranges()
-        self.game_tcp_var = ctk.StringVar(value=gf_tcp)
-        self.game_udp_var = ctk.StringVar(value=gf_udp)
-        for label, var in (("TCP", self.game_tcp_var), ("UDP", self.game_udp_var)):
-            ctk.CTkLabel(box, text=label, font=(FONT, 12), text_color=MUTED).pack(side="left", padx=(4, 2))
-            entry = ctk.CTkEntry(box, textvariable=var, width=130, height=36, font=(FONT, 13),
-                                 justify="center", fg_color=FIELD_BG, text_color=TEXT,
-                                 border_color=BORDER, border_width=1)
-            entry.pack(side="left", padx=4)
-            self._enable_clipboard(entry)
-        self._btn(box, "Применить", self._on_game_ports_apply, width=110).pack(side="left", padx=4)
-
-        c = self._card_row(p, "🚀", "Автозапуск обхода",
-                           "Запускать обход при старте приложения")
-        self.autostart_switch = self._cfg_switch(
-            c, "autostart_bypass",
-            on_msg="Автозапуск обхода: включён", off_msg="Автозапуск обхода: выключен")
-        self.autostart_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20), pady=12, sticky="e")
-
-        c = self._card_row(p, "🩺", "Авто-восстановление",
-                           "Перезапускать обход, если он упал или перестал работать")
-        self.recovery_switch = self._cfg_switch(
-            c, "auto_recovery",
-            on_msg="Авто-восстановление: включено", off_msg="Авто-восстановление: выключено")
-        self.recovery_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20), pady=12, sticky="e")
-
-        c = self._card_row(p, "🔒", "Шифрованный DNS (DoH)",
-                           "Системный DNS через DoH (часть блокировок — по DNS)")
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        _doh = zc.doh_status()
-        self.doh_provider = ctk.StringVar(
-            value={"cloudflare": "Cloudflare", "google": "Google"}.get(_doh["provider"], "Cloudflare"))
-        self._seg(box, ["Cloudflare", "Google"], command=self._on_doh_provider_change,
-                  variable=self.doh_provider).pack(side="left", padx=6)
-        self.doh_switch = self._switch(box, self._on_doh_toggle)
-        self.doh_switch.pack(side="left", padx=10)
-        if _doh["enabled"]:
-            self.doh_switch.select()
-
-        c = self._card_row(p, "🌐", "IPSet-фильтр", "Текущее состояние списка IP")
-        self.ipset_label = ctk.CTkLabel(c, text="…", font=(FONT, 12), text_color=MUTED)
-        self.ipset_label.grid(row=0, column=2, rowspan=2, padx=(0, 8), pady=12, sticky="e")
-        self._btn(c, "Обновить", self.on_update_ipset, width=110).grid(
-            row=0, column=3, rowspan=2, padx=14, pady=12)
-
-        c = self._card_row(p, "📃", "Списки доменов",
-                           "Встроенные списки сайтов (Discord, YouTube и др.)")
-        self.lists_label = ctk.CTkLabel(c, text="", font=(FONT, 12), text_color=MUTED)
-        self.lists_label.grid(row=0, column=2, rowspan=2, padx=(0, 8), pady=12, sticky="e")
-        self._btn(c, "Обновить", self.on_update_lists, width=110).grid(
-            row=0, column=3, rowspan=2, padx=14, pady=12)
-        self._refresh_lists_label()
-
-        self._section(p, "Инструменты")
-        c = self._card(p)
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=0, columnspan=3, padx=12, pady=12, sticky="w")
-        self._btn(box, "Диагностика", self.on_diagnostics).pack(side="left", padx=4)
-        self._btn(box, "Тест соединения", self.on_test).pack(side="left", padx=4)
-        self._btn(box, "Сохранить отчёт", self.on_support_bundle, width=160).pack(
-            side="left", padx=4)
-        self._btn(box, "Папка логов", self.on_open_logs, width=130).pack(side="left", padx=4)
-        self._btn(box, "Вернуть последнюю рабочую", self.on_restore_last_working,
-                  width=210).pack(side="left", padx=4)
-        box2 = ctk.CTkFrame(c, fg_color="transparent")
-        box2.grid(row=1, column=0, columnspan=3, padx=12, pady=(0, 12), sticky="w")
-        self._btn(box2, "Экспорт настроек", self.on_export_settings, width=160).pack(
-            side="left", padx=4)
-        self._btn(box2, "Импорт настроек", self.on_import_settings, width=160).pack(
-            side="left", padx=4)
-        return p
+        return _page_control.build_control_page(self)
 
     # -- страница: Свои сайты --------------------------------------------- #
     def _build_sites_page(self):
-        p = self._page()
-        self._title(p, "Свои сайты для обхода",
-                    "Добавьте сюда домены сайтов, которые нужно пробивать (например, "
-                    "rutracker.org). Они дополняют встроенные списки. По одному домену "
-                    "в строке — подпапки и поддомены учитываются автоматически.")
-
-        self._section(p, "Список доменов")
-        self._add_sites_editor(p, height=300)
-
-        self._section(p, "Исключения из обхода")
-        self._add_games_excl_card(p)
-        return p
+        return _page_sites.build_sites_page(self)
 
     def _on_games_excl_toggle(self):
         on = bool(self.games_excl_switch.get())
         changed = zc.set_game_exclusions(on)
         self.log_msg("Steam/Dota 2 " + ("исключены из обхода." if on
                      else "снова обрабатываются обходом."))
-        if changed and ((self.proc and self.proc.poll() is None)
-                        or zc.service_running()):
+        if changed and self._cached_bypass_running():
             self.log_msg("Перезапуск обхода для применения исключений…")
             self._bg(self._watchdog_restart)
 
@@ -983,7 +659,7 @@ class ZapretApp(ctk.CTk):
         self.sites_count.configure(text=f"сохранено: {len(clean)}")
         self.log_msg(f"[Свои сайты] сохранено доменов: {len(clean)}")
 
-        running = bool(self.proc and self.proc.poll() is None) or zc.service_running()
+        running = self._cached_bypass_running()
         if not running:
             messagebox.showinfo("Свои сайты",
                                 f"Сохранено доменов: {len(clean)}.\n"
@@ -997,79 +673,7 @@ class ZapretApp(ctk.CTk):
 
     # -- страница: Авто-поиск --------------------------------------------- #
     def _build_auto_page(self):
-        p = self._page()
-        self._title(p, "Авто-поиск стратегии",
-                    "Умный подбор: стратегии пробуются по приоритету — последняя "
-                    "рабочая, запасные из пула, похожие по типу десинка, затем "
-                    "остальные. В быстром режиме поиск останавливается, как только "
-                    "найдено несколько рабочих.")
-
-        self._section(p, "Что проверять")
-        c = self._card(p)
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=0, columnspan=3, padx=12, pady=10, sticky="w")
-        self.svc_vars = {}
-        for key in ("discord", "youtube", "google"):
-            var = ctk.BooleanVar(value=(key != "google"))
-            self.svc_vars[key] = var
-            ctk.CTkCheckBox(box, text=zc.AUTO_SERVICE_LABELS[key], variable=var,
-                            font=(FONT, 13), fg_color=ACCENT,
-                            hover_color=ACCENT_HOVER).pack(side="left", padx=12)
-        box2 = ctk.CTkFrame(c, fg_color="transparent")
-        box2.grid(row=1, column=0, columnspan=3, padx=12, pady=(0, 10), sticky="w")
-        self.fast_var = ctk.BooleanVar(value=self.cfg.get("auto_fast", True))
-        ctk.CTkCheckBox(box2, text="Быстрый режим (остановиться на первых рабочих)",
-                        variable=self.fast_var, font=(FONT, 13), fg_color=ACCENT,
-                        hover_color=ACCENT_HOVER, command=self._on_fast_toggle).pack(
-            side="left", padx=12)
-        ctk.CTkLabel(box2, text=f"выкл. — проверить все {len(self.presets)} и собрать полный пул",
-                     font=(FONT, 11), text_color=MUTED).pack(side="left", padx=14)
-
-        c = self._card(p)
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=0, columnspan=3, padx=12, pady=12, sticky="ew")
-        self.btn_auto_start = self._btn(box, "🔍  Начать поиск", self.on_auto_start,
-                                        accent=True, width=160)
-        self.btn_auto_start.pack(side="left", padx=4)
-        self.btn_auto_stop = self._btn(box, "■  Остановить", self.on_auto_stop, width=130)
-        self.btn_auto_stop.pack(side="left", padx=4)
-        self.btn_auto_stop.configure(state="disabled")
-        self.auto_bar = ctk.CTkProgressBar(box, width=240, progress_color=ACCENT,
-                                           fg_color=FIELD_BG)
-        self.auto_bar.pack(side="left", padx=14)
-        self.auto_bar.set(0)
-        self.auto_phase_lbl = ctk.CTkLabel(box, text="", font=(FONT, 12), text_color=MUTED)
-        self.auto_phase_lbl.pack(side="left", padx=4)
-
-        self._section(p, "Результаты (точная проверка кандидатов)")
-        c = self._card(p)
-        cols = ("strategy", "discord", "youtube", "google", "total", "ms")
-        self.tree = ttk.Treeview(c, columns=cols, show="headings", height=10,
-                                 style="Zap.Treeview")
-        heads = {"strategy": ("Стратегия", 250), "discord": ("Discord", 80),
-                 "youtube": ("YouTube", 80), "google": ("Google", 80),
-                 "total": ("Итог", 70), "ms": ("мс", 70)}
-        for col in cols:
-            t, w = heads[col]
-            self.tree.heading(col, text=t)
-            self.tree.column(col, width=w, anchor=("w" if col == "strategy" else "center"),
-                             stretch=(col == "strategy"))
-        self.tree.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
-        c.grid_columnconfigure(0, weight=1)
-        self._apply_tree_tags()
-
-        c = self._card(p)
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=0, padx=12, pady=12, sticky="w")
-        self.btn_apply_best = self._btn(box, "✔  Применить и запустить", self.on_apply_best,
-                                        accent=True, width=200)
-        self.btn_apply_best.pack(side="left", padx=4)
-        self.btn_apply_best.configure(state="disabled")
-        self.btn_install_best = self._btn(box, "Установить как службу",
-                                          self.on_install_best, width=200)
-        self.btn_install_best.pack(side="left", padx=4)
-        self.btn_install_best.configure(state="disabled")
-        return p
+        return _page_auto.build_auto_page(self, accent=ACCENT, accent_hover=ACCENT_HOVER)
 
     def _apply_tree_tags(self):
         # тема-зависимые теги строк таблицы (re-применяются при смене темы)
@@ -1087,106 +691,7 @@ class ZapretApp(ctk.CTk):
 
     # -- страница: Telegram ----------------------------------------------- #
     def _build_tgws_page(self):
-        p = self._page()
-        self._title(p, "Telegram-прокси",
-                    "Встроенный MTProto-прокси для Telegram (WebSocket-мост). "
-                    "Отдельная программа не нужна — всё работает внутри приложения. "
-                    "Запустите прокси и добавьте ссылку в Telegram.")
-        yield p
-        yield
-        self._section(p, "Статус")
-        c = self._card(p)
-        self.tg_dot = ctk.CTkLabel(c, text="●", font=(FONT, 24), text_color=MUTED)
-        self.tg_dot.grid(row=0, column=0, rowspan=2, padx=(16, 12), pady=14)
-        self.tg_title = ctk.CTkLabel(c, text="Проверка…", font=(FONT, 14, "bold"),
-                                     text_color=TEXT, anchor="w")
-        self.tg_title.grid(row=0, column=1, sticky="sw", pady=(14, 0))
-        self.tg_sub = ctk.CTkLabel(c, text="", font=(FONT, 11), text_color=MUTED, anchor="w")
-        self.tg_sub.grid(row=1, column=1, sticky="nw", pady=(0, 14))
-
-        yield
-        self._section(p, "Управление")
-        yield
-        c = self._card_row(p, "✈", "Встроенный прокси",
-                           f"Слушает {zc.TG_DEFAULT_HOST}:{zc.tg_get_port()}")
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        self.btn_tg_start = self._btn(box, "▶  Запустить", self.on_tg_start, accent=True)
-        self.btn_tg_start.pack(side="left", padx=4)
-        self.btn_tg_stop = self._btn(box, "■  Остановить", self.on_tg_stop)
-        self.btn_tg_stop.pack(side="left", padx=4)
-
-        yield
-        self._section(p, "Ссылка для Telegram")
-        c = self._card(p)
-        self.tg_link_var = ctk.StringVar(value=zc.tg_proxy_url())
-        tg_link_entry = ctk.CTkEntry(c, textvariable=self.tg_link_var, font=(FONT, 12),
-                                     height=36, fg_color=FIELD_BG, text_color=TEXT,
-                                     border_width=0)
-        tg_link_entry.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=12)
-        self._enable_clipboard(tg_link_entry)
-        c.grid_columnconfigure(0, weight=1)
-        self._btn(c, "Скопировать", self.on_tg_copy, width=130).grid(
-            row=0, column=1, padx=4, pady=12)
-        self._btn(c, "Открыть в Telegram", self.on_tg_open, accent=True, width=180).grid(
-            row=0, column=2, padx=(4, 12), pady=12)
-
-        ctk.CTkLabel(
-            p, wraplength=720, justify="left", font=(FONT, 11), text_color=MUTED,
-            text=("Как подключить: «Открыть в Telegram» добавит прокси автоматически, "
-                  "либо вручную — Telegram → Настройки → Данные и память → Прокси → "
-                  "Добавить прокси → MTProto, и включите его.")
-        ).pack(anchor="w", padx=12, pady=(6, 4))
-
-        yield
-        self._section(p, "Настройки прокси")
-        yield
-        c = self._card_row(p, "⚙", "Порт и секрет",
-                           "Порт локального прокси и MTProto-секрет")
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        self.tg_port_var = ctk.StringVar(value=str(zc.tg_get_port()))
-        tg_port_entry = ctk.CTkEntry(box, textvariable=self.tg_port_var, width=80,
-                                     height=36, font=(FONT, 13), justify="center",
-                                     fg_color=FIELD_BG, text_color=TEXT,
-                                     border_color=BORDER, border_width=1)
-        tg_port_entry.pack(side="left", padx=4)
-        self._enable_clipboard(tg_port_entry)
-        self._btn(box, "Применить", self.on_tg_apply_port, width=110).pack(side="left", padx=4)
-        self._btn(box, "Сменить секрет", self.on_tg_regen, width=150).pack(side="left", padx=4)
-
-        yield
-        c = self._card_row(p, "☁", "Запасной Cloudflare-прокси",
-                           "Резерв через публичные Cloudflare-воркеры. Их общий пул "
-                           "часто отдаёт 429 и вызывает обрывы — если Telegram и так "
-                           "работает, выключите, чтобы убрать моргание.")
-        self.cfproxy_switch = self._switch(c, self._on_cfproxy_toggle)
-        self.cfproxy_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20), pady=12, sticky="e")
-        if zc.tg_get_cfproxy():
-            self.cfproxy_switch.select()
-
-        yield
-        self._section(p, "Статистика")
-        c = self._card(p)
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=0, columnspan=3, padx=16, pady=14, sticky="w")
-        self.pstat_conn = ctk.CTkLabel(box, text="Соединения: —", font=(FONT, 13),
-                                       text_color=TEXT, anchor="w")
-        self.pstat_conn.pack(anchor="w")
-        self.pstat_traffic = ctk.CTkLabel(box, text="Трафик: —", font=(FONT, 13),
-                                          text_color=MUTED, anchor="w")
-        self.pstat_traffic.pack(anchor="w", pady=(2, 0))
-        self._btn(c, "Обновить", self._refresh_proxy_stats, width=110).grid(
-            row=0, column=3, padx=14, pady=12)
-
-        yield
-        self._section(p, "Диагностика прокси")
-        yield
-        c = self._card_row(p, "📜", "Лог прокси",
-                           "Журнал соединений прокси — для разбора обрывов и сбросов")
-        self._btn(c, "Открыть лог", self.on_open_proxy_log, width=140).grid(
-            row=0, column=2, rowspan=2, padx=14, pady=12)
-        return p
+        return _page_tgws.build_tgws_page(self)
 
     def _refresh_proxy_stats(self):
         def worker():
@@ -1229,38 +734,20 @@ class ZapretApp(ctk.CTk):
 
     # -- страница: Диагностика -------------------------------------------- #
     def _build_diag_page(self):
-        p = self._page()
-        self._title(p, "Диагностика и совместимость",
-                    "Проверка окружения: права, драйвер WinDivert, конфликты с другими "
-                    "обходами и сетевым ПО, порты, DNS, доступность сайтов. Рядом с "
-                    "проблемой — кнопка быстрого исправления.")
+        return _page_diag.build_diag_page(self)
 
-        self._section(p, "Действия")
-        c = self._card(p)
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=0, columnspan=3, padx=12, pady=12, sticky="w")
-        self.btn_diag_run = self._btn(box, "🔄  Проверить заново", self.on_diag_run,
-                                      accent=True, width=190)
-        self.btn_diag_run.pack(side="left", padx=4)
-        self._btn(box, "Остановить конфликты", lambda: self.on_diag_fix("stop_conflicts"),
-                  width=190).pack(side="left", padx=4)
-        self._btn(box, "Сбросить WinDivert", lambda: self.on_diag_fix("reset_windivert"),
-                  width=180).pack(side="left", padx=4)
-        box2 = ctk.CTkFrame(c, fg_color="transparent")
-        box2.grid(row=1, column=0, columnspan=3, padx=12, pady=(0, 12), sticky="w")
-        self._btn(box2, "Перезапустить обход", self.on_diag_restart, width=190).pack(
-            side="left", padx=4)
-        self._btn(box2, "⚠ Остановить все winws", self.on_stop_all_winws,
-                  width=210).pack(side="left", padx=4)
-        self._btn(box2, "Сохранить отчёт", self.on_support_bundle, width=170).pack(
-            side="left", padx=4)
-
-        self._section(p, "Результаты проверки")
-        self.diag_list = ctk.CTkFrame(p, fg_color="transparent")
-        self.diag_list.pack(fill="x", padx=10, pady=0)
-        ctk.CTkLabel(self.diag_list, text="Нажмите «Проверить заново».",
-                     font=(FONT, 12), text_color=MUTED).pack(anchor="w", padx=8, pady=8)
-        return p
+    def on_screen_share_help(self):
+        messagebox.showinfo("Проверка Go Live", (
+            "Оставьте тот же звонок, пресет и зрителя. Демонстрируйте окно Блокнота "
+            "и печатайте в нём, чтобы зритель мог подтвердить, что кадры меняются.\n\n"
+            "1. Сравните приложение Discord с веб-версией в браузере на этом же компьютере. "
+            "Если через браузер видно, отключите в приложении аппаратное ускорение видео "
+            "(«Голос и видео» → «Видео» → «Дополнительно») и повторите тест.\n\n"
+            "2. Если в обоих клиентах экран чёрный, повторите тот же тест через другую сеть "
+            "(например, точку доступа телефона). Запишите, сохранился ли голос.\n\n"
+            "3. Для отчёта запишите время, клиент, пресет и результат у зрителя. "
+            "Затем нажмите «Проверить заново» и «Сохранить отчёт»."
+        ), parent=self)
 
     def on_diag_run(self):
         if getattr(self, "_diag_busy", False):
@@ -1287,23 +774,23 @@ class ZapretApp(ctk.CTk):
 
     def _render_diag(self, items):
         self._diag_busy = False
-        try:
-            self.btn_diag_run.configure(state="normal", text="🔄  Проверить заново")
-        except Exception:
-            pass
-        for w in self.diag_list.winfo_children():
-            w.destroy()
-        colors = {"ok": GREEN, "warn": YELLOW, "bad": RED}
+        self._cfgw("btn_diag_run", state="normal", text="🔄  Проверить заново")
         n_bad = sum(1 for it in items if it["status"] == "bad")
         n_warn = sum(1 for it in items if it["status"] == "warn")
         self._set_diag_badge(n_bad)
+        diag_list = self._widget_alive("diag_list")
+        if diag_list is None:
+            return
+        for w in diag_list.winfo_children():
+            w.destroy()
+        colors = {"ok": GREEN, "warn": YELLOW, "bad": RED}
         summary = ("Всё в порядке." if not n_bad and not n_warn
                    else f"Проблемы: {n_bad} критич., {n_warn} предупр.")
-        ctk.CTkLabel(self.diag_list, text=summary, font=(FONT, 13, "bold"),
+        ctk.CTkLabel(diag_list, text=summary, font=(FONT, 13, "bold"),
                      text_color=(RED if n_bad else (YELLOW if n_warn else GREEN))).pack(
             anchor="w", padx=8, pady=(2, 8))
         for it in items:
-            row = ctk.CTkFrame(self.diag_list, corner_radius=10, fg_color=CARD_BG)
+            row = ctk.CTkFrame(diag_list, corner_radius=10, fg_color=CARD_BG)
             row.pack(fill="x", padx=4, pady=4)
             row.grid_columnconfigure(1, weight=1)
             ctk.CTkLabel(row, text="●", font=(FONT, 18),
@@ -1388,129 +875,11 @@ class ZapretApp(ctk.CTk):
 
     # -- страница: Настройки приложения ----------------------------------- #
     def _build_settings_page(self):
-        p = self._page()
-        self._title(p, "Настройки приложения",
-                    "Параметры самого приложения: обновления, оформление, трей, антивирус.")
-
-        yield p
-        yield
-        self._section(p, "Обновления")
-        yield
-        c = self._card_row(p, "⬆", f"Версия {zc.APP_VERSION}",
-                           "Проверить и установить новую версию с GitHub")
-        box = ctk.CTkFrame(c, fg_color="transparent")
-        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        self.upd_label = ctk.CTkLabel(box, text="", font=(FONT, 11), text_color=MUTED)
-        self.upd_label.pack(side="left", padx=(0, 8))
-        self._btn(box, "Проверить", self.on_check_update, accent=True,
-                  width=120).pack(side="left", padx=4)
-
-        yield
-        c = self._card_row(p, "🔄", "Автопроверка обновлений",
-                           "Проверять новые версии при запуске")
-        self.update_switch = self._switch(c, self._on_update_toggle)
-        self.update_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20), pady=12, sticky="e")
-        if zc.get_update_enabled():
-            self.update_switch.select()
-
-        yield
-        self._section(p, "Оформление")
-        yield
-        c = self._card_row(p, "🌗", "Тема", "Тёмная / светлая / системная")
-        self.appearance_var = ctk.StringVar(
-            value={v: k for k, v in APPEARANCE.items()}.get(
-                self.cfg.get("appearance", "light"), "Тёмная"))
-        self._seg(c, list(APPEARANCE.keys()), command=self._on_appearance_change,
-                  variable=self.appearance_var).grid(
-            row=0, column=2, rowspan=2, padx=14, pady=12)
-
-        yield
-        c = self._card_row(p, "🎨", "Акцентный цвет", "Цвет кнопок и выделения")
-        self.theme_var = ctk.StringVar(
-            value=self.cfg.get("accent_name") if self.cfg.get("accent_name") in THEMES
-            else "Синяя")
-        self._menu(c, list(THEMES.keys()), self.theme_var, self._on_theme_change).grid(
-            row=0, column=2, rowspan=2, padx=14, pady=12)
-
-        yield
-        self._section(p, "Поведение")
-        yield
-        c = self._card_row(p, "📥", "Сворачивать в трей",
-                           "При закрытии окна прятать в трей (обход продолжит работать)")
-        self.tray_switch = self._cfg_switch(c, "minimize_to_tray", default=True)
-        self.tray_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20), pady=12, sticky="e")
-
-        yield
-        c = self._card_row(p, "🚀", "Полный автозапуск при включении ПК",
-                           "Приложение, обход и Telegram-прокси стартуют при входе "
-                           "в систему (свернётся в трей)")
-        self.full_autostart_switch = self._switch(c, self._on_full_autostart_toggle)
-        self.full_autostart_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20),
-                                        pady=12, sticky="e")
-        self._sync_autostart_switch()
-
-        yield
-        self._section(p, "Списки и обход")
-        yield
-        c = self._card_row(p, "📃", "Автообновление списков и IPSet",
-                           "Раз в неделю подтягивать свежие списки сайтов и IP-набор "
-                           "(ipset-all) из upstream — чтобы обход не устаревал")
-        self.lists_auto_switch = self._cfg_switch(c, "lists_auto_update")
-        self.lists_auto_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20), pady=12, sticky="e")
-
-        yield
-        c = self._card_row(p, "🔁", "Авто-переподбор при сбое",
-                           "Если все запасные стратегии перестали работать — "
-                           "автоматически запустить авто-поиск и применить лучшую")
-        self.research_switch = self._cfg_switch(c, "auto_research_on_fail")
-        self.research_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20), pady=12, sticky="e")
-
-        yield
-        c = self._card_row(p, "🔔", "Уведомления",
-                           "Всплывающие сообщения о событиях обхода (переключение, "
-                           "восстановление, обновление списков)")
-        self.notif_switch = self._cfg_switch(c, "notifications", default=True)
-        self.notif_switch.grid(row=0, column=2, rowspan=2, padx=(0, 20), pady=12, sticky="e")
-
-        yield
-        self._section(p, "Антивирус")
-        yield
-        c = self._card_row(p, "🛡", "Windows Defender",
-                           "Добавить папку в исключения — меньше ложных срабатываний AV")
-        self._btn(c, "Добавить в исключения", self.on_add_defender_exclusion,
-                  accent=True, width=200).grid(row=0, column=2, rowspan=2, padx=14, pady=12)
-        return p
+        return _page_settings.build_settings_page(self)
 
     # -- страница: Журнал ------------------------------------------------- #
     def _build_log_page(self):
-        p = ctk.CTkFrame(self.container, fg_color=WIN_BG)
-        p.grid_rowconfigure(2, weight=1)
-        p.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(p, text="Журнал", font=(FONT_DISPLAY, 25), text_color=TEXT,
-                     anchor="w").grid(row=0, column=0, sticky="w", padx=16, pady=(12, 6))
-
-        bar = ctk.CTkFrame(p, fg_color="transparent")
-        bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
-        bar.grid_columnconfigure(0, weight=1)
-        self.log_filter_var = ctk.StringVar()
-        self.log_filter_var.trace_add("write", lambda *a: self._render_log())
-        log_filter_entry = ctk.CTkEntry(bar, textvariable=self.log_filter_var, height=34,
-                                        font=(FONT, 12), placeholder_text="Фильтр по тексту…",
-                                        fg_color=FIELD_BG, text_color=TEXT,
-                                        border_color=BORDER, border_width=1)
-        log_filter_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self._enable_clipboard(log_filter_entry)
-        self.log_count_lbl = ctk.CTkLabel(bar, text="", font=(FONT, 11), text_color=MUTED)
-        self.log_count_lbl.grid(row=0, column=1, padx=(0, 8))
-        self._btn(bar, "Копировать", self.on_copy_log, width=120).grid(row=0, column=2, padx=4)
-        self._btn(bar, "Очистить", self.clear_log, width=110).grid(row=0, column=3, padx=(4, 0))
-
-        self.logbox = ctk.CTkTextbox(p, font=(FONT_MONO, 12), fg_color=LOG_BG,
-                                     text_color=LOG_FG, wrap="none")
-        self.logbox.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 12))
-        self.logbox.configure(state="disabled")
-        self.log_msg("Готово. Выберите пресет и нажмите «Запустить».")
-        return p
+        return _page_log.build_log_page(self)
 
     def _log_matches(self, line):
         flt = self.log_filter_var.get().strip().lower() if hasattr(self, "log_filter_var") else ""
@@ -1647,6 +1016,7 @@ class ZapretApp(ctk.CTk):
 
     def _apply_status(self, running, installed, svc_run, ipset, tg):
         self._status_snapshot = (running, installed, svc_run, ipset, tg)
+        self._cached_svc_running = svc_run
         self._status_busy = False
         if running:
             self.ctl_dot.configure(text_color=GREEN)
@@ -1666,10 +1036,22 @@ class ZapretApp(ctk.CTk):
         if installed:
             sub += f"   ·   служба: {'работает' if svc_run else 'установлена'}"
         self.ctl_status_sub.configure(text=sub)
-        busy = self.auto_running or self._stop_busy or self._start_busy
-        self.btn_start.configure(state="disabled" if running or busy else "normal")
-        can_stop = running or self.auto_running or self._start_busy or self.runtime.desired != "stopped"
-        self.btn_stop.configure(state="normal" if can_stop and not self._stop_busy else "disabled")
+        avail = compute_action_availability(
+            running=running,
+            svc_running=svc_run,
+            auto_running=self.auto_running,
+            start_busy=self._start_busy,
+            stop_busy=self._stop_busy,
+            recovery_busy=getattr(self, "_recovery_busy", False),
+            svc_busy=getattr(self, "_svc_busy", False),
+            desired=self.runtime.desired,
+        )
+        self._bypass_state = avail.state
+        self.btn_start.configure(state="normal" if avail.start_enabled else "disabled")
+        self.btn_stop.configure(state="normal" if avail.stop_enabled else "disabled")
+        svc_btn_state = "normal" if avail.service_actions_enabled else "disabled"
+        self._cfgw("btn_svc_install", state=svc_btn_state)
+        self._cfgw("btn_svc_remove", state=svc_btn_state)
         self._cfgw("ipset_label", text=f"IPSet: {ipset}")
         if installed:
             self._cfgw("svc_label", text="работает" if svc_run else "остановлена",
@@ -1689,9 +1071,10 @@ class ZapretApp(ctk.CTk):
         self._cfgw("dash_proxy_dot", text_color=GREEN if tg else MUTED)
         self._cfgw("dash_proxy_lbl", text="Включён" if tg else "Выключен")
 
-        if self.tray is not None:
+        if self.tray is not None and getattr(self, "_tray_running_state", None) is not running:
             try:
-                self.tray.icon = self._make_tray_image(running)
+                self.tray.icon = self._get_tray_image(running)
+                self._tray_running_state = running
             except Exception:
                 pass
 
@@ -1760,7 +1143,9 @@ class ZapretApp(ctk.CTk):
                 self.log_msg(f"[Запуск] {exc}")
             finally:
                 self._start_busy = False
-                self.post(lambda: self._cfgw("btn_start", state="normal", text="Запустить обход"))
+                still_running = bool(self.proc and self.proc.poll() is None)
+                self.post(lambda run=still_running: self._cfgw(
+                    "btn_start", state="disabled" if run else "normal", text="Запустить обход"))
                 self.post(self.refresh_status)
                 self.post(self.on_health_check)
         self._bg(worker)
@@ -1834,7 +1219,7 @@ class ZapretApp(ctk.CTk):
         self._bg(worker)
 
     def on_install_service(self):
-        if self.auto_running or self._stop_busy:
+        if self.auto_running or self._stop_busy or getattr(self, "_svc_busy", False):
             return
         preset = self._selected_preset()
         if not preset:
@@ -1843,6 +1228,7 @@ class ZapretApp(ctk.CTk):
                                    "как службу автозапуска?"):
             return
         mode = zc.get_game_mode()
+        self._svc_busy = True
         token = self.runtime.request("service")
         self.log_msg(f"--- Установка службы из «{preset['name']}» ---")
 
@@ -1859,6 +1245,8 @@ class ZapretApp(ctk.CTk):
             except Exception as exc:
                 self.log_msg(f"[Служба] {exc}")
                 return
+            finally:
+                self._svc_busy = False
             if log:
                 self.log_msg(log)
             if ok:
@@ -1874,22 +1262,28 @@ class ZapretApp(ctk.CTk):
         self._bg(worker)
 
     def on_remove_service(self):
-        if self.auto_running or self._stop_busy:
+        if self.auto_running or self._stop_busy or getattr(self, "_svc_busy", False):
             return
-        if not zc.service_installed():
-            messagebox.showinfo("Zapret", "Служба не установлена.")
-            return
+        self._svc_busy = True
         self.log_msg("--- Удаление службы ---")
         token = self.runtime.request("stopped")
 
         def worker():
             try:
+                if not zc.service_installed():
+                    self.log_msg("Служба не установлена.")
+                    self.post(lambda: messagebox.showinfo("Zapret", "Служба не установлена."))
+                    return
                 with self.runtime.transition(token):
                     zc.remove_service()
                 self.log_msg("Служба удалена.")
+            except Superseded:
+                pass
             except Exception as exc:
                 self.log_msg(f"[Служба] {exc}")
-            self.post(self.refresh_status)
+            finally:
+                self._svc_busy = False
+                self.post(self.refresh_status)
 
         self._bg(worker)
 
@@ -1950,14 +1344,21 @@ class ZapretApp(ctk.CTk):
     def _autostart_bypass(self):
         if self._closing or getattr(self, "_startup_cancelled", False):
             return
-        if zc.service_running():
-            self.log_msg("Обход уже обеспечивает служба zapret.")
-            return
-        if self.cfg.get("svc_stopped_for_search") and zc.service_installed():
-            return   # службу сейчас вернёт _startup_service_restore
-        if not zc.winws_running():
-            self.log_msg("Автозапуск обхода…")
-            self.on_start()
+
+        def worker():
+            if self._closing or getattr(self, "_startup_cancelled", False):
+                return
+            if zc.service_running():
+                self.log_msg("Обход уже обеспечивает служба zapret.")
+                return
+            if self.cfg.get("svc_stopped_for_search") and zc.service_installed():
+                return   # службу сейчас вернёт _startup_service_restore
+            if not zc.winws_running():
+                self.log_msg("Автозапуск обхода…")
+                self.post(lambda: None if (self._closing or getattr(self, "_startup_cancelled", False))
+                          else self.on_start())
+
+        self._bg(worker)
 
     def _autostart_proxy(self):
         if zc.tg_proxy_running():
@@ -1974,19 +1375,19 @@ class ZapretApp(ctk.CTk):
         self._autostart_proxy()
 
     def _watchdog_loop(self):
-        failures, healthy = {}, 0
+        episode = HealthEpisode(zc.WATCHDOG_FAIL_THRESHOLD)
         network = None
         episode_token = self.runtime.token
         while not self._closing:
             token = self.runtime.token
             if token is not episode_token:
-                failures, healthy = {}, 0
+                episode.reset()
                 episode_token = token
             if not self.runtime.wait(token, zc.WATCHDOG_INTERVAL):
                 continue
             try:
                 if not self.cfg.get("auto_recovery") or self.auto_running or self.runtime.busy or self._stop_busy:
-                    failures, healthy = {}, 0
+                    episode.reset()
                     continue
                 if self.runtime.desired == "stopped":
                     continue
@@ -2000,9 +1401,10 @@ class ZapretApp(ctk.CTk):
                     self.post(self._invalidate_health)
                     network = current_network
                     self._recovery_failed.clear()
-                    failures, healthy = {}, 0
+                    episode.reset()
                     episode_token = token
                 if not self._managed_bypass_running():
+                    episode.reset()
                     self._recover(False, token)
                     continue
                 hosts = self._recovery_hosts()
@@ -2011,23 +1413,19 @@ class ZapretApp(ctk.CTk):
                 results = zc.check_hosts(hosts, 3, 1)
                 if not self.runtime.valid(token):
                     continue
-                failures = {h: 0 if results[h][0] else failures.get(h, 0) + 1 for h in hosts}
-                if not any(failures.values()):
-                    healthy += 1
-                    if healthy >= 2:
-                        self._recovery_failed.clear()
-                else:
-                    healthy = 0
-                if any(n >= zc.WATCHDOG_FAIL_THRESHOLD for n in failures.values()):
-                    if all(failures.values()):
+                failed = episode.observe(hosts, results)
+                if episode.healthy_cycles >= 2:
+                    self._recovery_failed.clear()
+                    self._restart_exhausted = None
+                if failed:
+                    if episode.all_unreachable:
                         controls = zc.check_hosts(["www.microsoft.com", "www.cloudflare.com"], 3, 1)
                         if not any(ok for ok, _ in controls.values()):
                             self.log_msg("[watchdog] Нет подтверждения доступа к интернету; перебор приостановлен.")
                             continue
-                    failed = ", ".join(h for h, n in failures.items() if n >= zc.WATCHDOG_FAIL_THRESHOLD)
-                    self.log_msg(f"[watchdog] Повторный сбой TLS: {failed}")
+                    self.log_msg(f"[watchdog] Повторный сбой TLS: {', '.join(failed)}")
                     self._recover(True, token)
-                    failures = {}
+                    episode.reset()
             except Superseded:
                 continue
             except Exception as exc:
@@ -2196,31 +1594,63 @@ class ZapretApp(ctk.CTk):
         except Exception as e:
             self.log_msg(str(e))
 
+    def _apply_live_theme(self):
+        """Применить тему и акцент на месте — без сноса и пересоздания виджетов."""
+        self._init_ttk_style()
+        if hasattr(self, "_theme_registry"):
+            self._theme_registry.apply(ACCENT, ACCENT_HOVER, SEG_SEL, SEG_SEL_HOVER)
+        cur = getattr(self, "_current_page", "control")
+        for k, (b, bar) in getattr(self, "nav_buttons", {}).items():
+            active = (k == cur)
+            try:
+                b.configure(fg_color=CARD_BG if active else "transparent",
+                            text_color=ACCENT if active else TEXT)
+                bar.configure(fg_color=ACCENT if active else "transparent")
+            except Exception:
+                pass
+        self._tray_images = None
+        if self.tray is not None and self._tray_running_state is not None:
+            current_run = self._tray_running_state
+            self._tray_running_state = None
+            try:
+                self.tray.icon = self._get_tray_image(current_run)
+                self._tray_running_state = current_run
+            except Exception:
+                pass
+
     def _on_appearance_change(self, value):
         mode = APPEARANCE.get(value, "light")
         self.cfg["appearance"] = mode
         zc.update_config({"appearance": self.cfg["appearance"]})
         ctk.set_appearance_mode(mode)
-        # у акцента свой вариант под светлую/тёмную — пересчитать под новый режим
-        # и пересобрать интерфейс (акценты хранятся как одиночные цвета режима)
         _apply_accent(self.cfg.get("accent_name", "Синяя"))
-        self._rebuild_ui()
+        self._apply_live_theme()
         self.log_msg(f"Тема: {value.lower()}.")
 
     def _on_theme_change(self, value):
-        # акцент применяется СРАЗУ, без перезапуска — пересобираем интерфейс
         _apply_accent(value)
         self.cfg["accent_name"] = value
         zc.update_config({"accent_name": self.cfg["accent_name"]})
-        self._rebuild_ui()
+        self._apply_live_theme()
         self.log_msg(f"Акцент: {value}.")
 
     def _rebuild_ui(self):
-        """Пересобрать сайдбар и страницы под новый акцент (на месте, без
-        перезапуска процесса). Динамика восстанавливается после пересборки."""
+        """Пересобрать сайдбар и страницы (при смене простого/полного режима).
+        Несохранённый ввод в «Своих сайтах» и динамика сохраняются."""
+        sites_box = self._widget_alive("sites_box")
+        if sites_box is not None:
+            try:
+                raw_text = sites_box.get("1.0", "end-1c")
+                saved_text = "\n".join(zc.read_user_domains())
+                if raw_text.strip() != saved_text.strip():
+                    self._sites_draft = raw_text
+            except Exception:
+                pass
         for builder in self._page_jobs.values():
             builder.close()
         self._page_jobs.clear()
+        if hasattr(self, "_theme_registry"):
+            self._theme_registry.clear()
         cur = getattr(self, "_current_page", "control")
         for attr in ("_sidebar", "container"):
             w = getattr(self, attr, None)
@@ -2237,12 +1667,21 @@ class ZapretApp(ctk.CTk):
         for attr in ("ipset_label", "svc_label", "lists_label", "tg_dot",
                      "tg_title", "tg_sub", "dash_proxy_dot", "dash_proxy_lbl",
                      "pstat_conn", "pstat_traffic", "upd_label",
-                     "simple_fix_btn", "simple_fix_lbl"):
+                     "simple_fix_btn", "simple_fix_lbl", "btn_svc_install", "btn_svc_remove",
+                     "doh_switch", "doh_provider", "diag_list", "btn_diag_run",
+                     "auto_bar", "auto_phase_lbl", "btn_auto_start", "btn_auto_stop",
+                     "btn_apply_best", "btn_install_best", "full_autostart_switch",
+                     "games_excl_switch", "sites_box", "sites_count", "recovery_switch",
+                     "preset_hint", "strategy_menu", "update_switch", "tray_switch",
+                     "lists_auto_switch", "research_switch", "notif_switch",
+                     "game_seg", "btn_tg_start", "btn_tg_stop", "cfproxy_switch"):
             if hasattr(self, attr):
                 delattr(self, attr)
         for attr in ("logbox", "log_filter_var", "log_count_lbl", "tree"):
             if hasattr(self, attr):
                 delattr(self, attr)
+        self._tray_images = None
+        self._tray_running_state = None
         self._diag_loaded = False        # пересобранная диагностика авто-обновится
         self._init_ttk_style()
         self._build_layout()
@@ -2307,9 +1746,11 @@ class ZapretApp(ctk.CTk):
             on = zc.autostart_enabled()
 
             def apply():
+                sw = self._widget_alive("full_autostart_switch")
+                if sw is None:
+                    return
                 try:
-                    (self.full_autostart_switch.select() if on
-                     else self.full_autostart_switch.deselect())
+                    sw.select() if on else sw.deselect()
                 except Exception:
                     pass
             self.post(apply)
@@ -2346,7 +1787,11 @@ class ZapretApp(ctk.CTk):
                                  "Telegram-прокси будут стартовать при входе в систему.")
                 else:
                     self.log_msg(f"[!] Автозапуск: {msg}")
-                    self.post(lambda: self.full_autostart_switch.deselect())
+                    def revert():
+                        sw = self._widget_alive("full_autostart_switch")
+                        if sw is not None:
+                            sw.deselect()
+                    self.post(revert)
             else:
                 zc.disable_autostart()
                 self.log_msg("Полный автозапуск выключен.")
@@ -2354,43 +1799,30 @@ class ZapretApp(ctk.CTk):
         self._bg(worker)
 
     def _make_tray_image(self, running):
-        try:
-            base = Image.open(self._asset("icon.png")).convert("RGBA").resize((64, 64))
-        except Exception:
-            base = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-            d = ImageDraw.Draw(base)
-            d.rounded_rectangle([4, 4, 60, 60], radius=14, fill=ACCENT)
-            d.polygon([(34, 11), (19, 38), (30, 38), (27, 53), (45, 25), (33, 25)],
-                      fill="#ffffff")
-        img = base.copy()
-        d = ImageDraw.Draw(img)
-        dot = _pick(GREEN if running else MUTED)
-        d.ellipse([44, 44, 60, 60], fill=dot, outline="#15161c", width=2)
-        return img
+        return _make_tray_img(self._asset("icon.png"), ACCENT, running)
+
+    def _get_tray_image(self, running):
+        if not self._tray_images:
+            self._tray_images = {
+                False: self._make_tray_image(False),
+                True: self._make_tray_image(True),
+            }
+        return self._tray_images[bool(running)]
 
     def _setup_tray(self):
         if not _TRAY_OK:
             return
-
-        def menu():
-            return pystray.Menu(
-                pystray.MenuItem("Показать", lambda: self.post(self._tray_show),
-                                 default=True),
-                pystray.MenuItem(
-                    lambda i: "Остановить обход" if self._managed_bypass_running()
-                    else "Запустить обход",
-                    lambda: self.post(self._tray_toggle_bypass)),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("Выход", lambda: self.post(self._real_quit)),
-            )
-
-        try:
-            self.tray = pystray.Icon("ZapretGUI", self._make_tray_image(False),
-                                     "Zapret GUI", menu())
-            threading.Thread(target=self.tray.run, daemon=True).start()
-        except Exception as e:
-            self.tray = None
-            self.log_msg(f"[трей] недоступен: {e}")
+        self._tray_ctrl = TrayController(
+            asset_path=self._asset("icon.png"),
+            get_accent=lambda: ACCENT,
+            is_running=self._cached_bypass_running,
+            on_show=lambda: self.post(self._tray_show),
+            on_toggle=lambda: self.post(self._tray_toggle_bypass),
+            on_quit=lambda: self.post(self._real_quit),
+            on_error=self.log_msg,
+        )
+        self.tray = self._tray_ctrl.start()
+        self._tray_running_state = False if self.tray is not None else None
 
     def _tray_show(self):
         try:
@@ -2401,7 +1833,7 @@ class ZapretApp(ctk.CTk):
             pass
 
     def _tray_toggle_bypass(self):
-        if self._managed_bypass_running():
+        if self._cached_bypass_running():
             self.on_stop()
         else:
             self.on_start()
@@ -2731,14 +2163,26 @@ class ZapretApp(ctk.CTk):
         """Вернуть обход, остановленный перед самообновлением."""
         if self._closing or getattr(self, "_startup_cancelled", False):
             return
-        if self._managed_bypass_running() or zc.winws_running():
-            return
         if name not in self.preset_by_name:
             self.log_msg(f"После обновления не найден пресет «{name}»; обход не запущен.")
             return
-        self.log_msg(f"Возвращаю обход после обновления: «{name}».")
-        self.strategy_var.set(name)
-        self.on_start()
+
+        def worker():
+            if self._closing or getattr(self, "_startup_cancelled", False):
+                return
+            if self._managed_bypass_running() or zc.winws_running():
+                return
+
+            def start_ui():
+                if self._closing or getattr(self, "_startup_cancelled", False):
+                    return
+                self.log_msg(f"Возвращаю обход после обновления: «{name}».")
+                self.strategy_var.set(name)
+                self.on_start()
+
+            self.post(start_ui)
+
+        self._bg(worker)
 
     def show_args(self):
         preset = self._selected_preset()
@@ -2761,20 +2205,22 @@ class ZapretApp(ctk.CTk):
         """Запустить встроенный прокси в фоне и честно доложить результат
         в журнал (общий код для кнопки, автозапуска и «Открыть в Telegram»)."""
         def worker():
-            try:
-                zc.tg_proxy_start()
-                time.sleep(1.3)
-            except Exception as e:
-                self.log_msg(f"[ОШИБКА] Telegram-прокси: {e}")
-                return
-            if zc.tg_proxy_running():
-                self.log_msg(ok_msg)
-                if on_ok:
-                    self.post(on_ok)
-            else:
-                self.log_msg("[ОШИБКА] прокси не запустился: "
-                             + (zc.tg_last_error() or "возможно, порт занят"))
-            self.post(self.refresh_status)
+            with self._tg_ui_lock:
+                try:
+                    zc.tg_proxy_start()
+                    time.sleep(1.3)
+                except Exception as e:
+                    self.log_msg(f"[ОШИБКА] Telegram-прокси: {e}")
+                    self.post(self.refresh_status)
+                    return
+                if zc.tg_proxy_running():
+                    self.log_msg(ok_msg)
+                    if on_ok:
+                        self.post(on_ok)
+                else:
+                    self.log_msg("[ОШИБКА] прокси не запустился: "
+                                 + (zc.tg_last_error() or "возможно, порт занят"))
+                self.post(self.refresh_status)
 
         self._bg(worker)
 
@@ -2788,9 +2234,14 @@ class ZapretApp(ctk.CTk):
         self.log_msg("Остановка Telegram-прокси…")
 
         def worker():
-            zc.tg_proxy_stop()
-            self.log_msg("Telegram-прокси остановлен.")
-            self.post(self.refresh_status)
+            with self._tg_ui_lock:
+                try:
+                    zc.tg_proxy_stop()
+                    self.log_msg("Telegram-прокси остановлен.")
+                except Exception as exc:
+                    self.log_msg(f"[ОШИБКА] остановка Telegram-прокси: {exc}")
+                finally:
+                    self.post(self.refresh_status)
 
         self._bg(worker)
 
@@ -2818,12 +2269,17 @@ class ZapretApp(ctk.CTk):
     def _tg_restart(self):
         """Перезапустить встроенный прокси (для применения настроек на лету)."""
         def worker():
-            if zc.tg_proxy_running():
-                zc.tg_proxy_stop()
-                time.sleep(0.6)
-                zc.tg_proxy_start()
-                self.log_msg("Прокси перезапущен.")
-            self.post(self.refresh_status)
+            with self._tg_ui_lock:
+                try:
+                    if zc.tg_proxy_running():
+                        zc.tg_proxy_stop()
+                        time.sleep(0.4)
+                        zc.tg_proxy_start()
+                        self.log_msg("Прокси перезапущен.")
+                except Exception as exc:
+                    self.log_msg(f"[ОШИБКА] перезапуск Telegram-прокси: {exc}")
+                finally:
+                    self.post(self.refresh_status)
         self._bg(worker)
 
     def _on_cfproxy_toggle(self):
@@ -2871,14 +2327,19 @@ class ZapretApp(ctk.CTk):
         self._bg(worker)
 
     def _restore_doh_controls(self):
+        sw = self._widget_alive("doh_switch")
+        if sw is None:
+            return
         status = zc.doh_status()
         if status["enabled"]:
-            self.doh_switch.select()
+            sw.select()
         else:
-            self.doh_switch.deselect()
-        self.doh_provider.set({"cloudflare": "Cloudflare", "google": "Google"}.get(
-            status["provider"], "Cloudflare"))
-        self.doh_switch.configure(state="normal")
+            sw.deselect()
+        prov = getattr(self, "doh_provider", None)
+        if prov is not None:
+            prov.set({"cloudflare": "Cloudflare", "google": "Google"}.get(
+                status["provider"], "Cloudflare"))
+        sw.configure(state="normal")
 
     def _on_doh_provider_change(self, _value=None):
         # если DoH уже включён — сразу переключить DNS на нового провайдера
@@ -2928,7 +2389,7 @@ class ZapretApp(ctk.CTk):
         self._tg_start_verified(on_ok=lambda: self._open_link(link))
 
     # -- авто-поиск (двухфазный) ------------------------------------------ #
-    def on_auto_start(self):
+    def on_auto_start(self, *, autoapply=False):
         if self.auto_running or self._stop_busy:
             return
         services = [s for s in ("discord", "youtube", "google") if self.svc_vars[s].get()]
@@ -2938,6 +2399,7 @@ class ZapretApp(ctk.CTk):
         if not self.presets:
             messagebox.showwarning("Авто-поиск", "Не найдено ни одного пресета.")
             return
+        self._auto_autoapply = autoapply
         self._previous_search = (list(getattr(self, "_search_results", [])),
                                  list(getattr(self, "_auto_services", [])), self.auto_total_targets)
         self.auto_total_targets = sum(len(zc.AUTO_TARGETS[s]) for s in services)
@@ -3081,8 +2543,12 @@ class ZapretApp(ctk.CTk):
             self.post(self._auto_done)
 
     def _auto_prog(self, frac, text):
-        self.auto_bar.set(max(0.0, min(1.0, frac)))
-        self.auto_phase_lbl.configure(text=text)
+        bar = self._widget_alive("auto_bar") if hasattr(self, "_widget_alive") else getattr(self, "auto_bar", None)
+        if bar is not None:
+            bar.set(max(0.0, min(1.0, frac)))
+        lbl = self._widget_alive("auto_phase_lbl") if hasattr(self, "_widget_alive") else getattr(self, "auto_phase_lbl", None)
+        if lbl is not None:
+            lbl.configure(text=text)
         self._cfgw("simple_fix_lbl", text=text)   # зеркало на простой странице
 
     def _auto_add_row(self, name, per, total, avg_lat, counts):
@@ -3185,8 +2651,8 @@ class ZapretApp(ctk.CTk):
         # авто-применение (когда поиск запущен watchdog'ом из-за деградации)
         if getattr(self, "_auto_autoapply", False):
             self._auto_autoapply = False
-            if self.auto_best:
-                name = self.auto_best[0]
+            if pool:
+                name = pool[0]
                 self.log_msg(f"[Авто-поиск] применяю найденную стратегию «{name}»")
                 token = self._auto_token
                 if self.runtime.desired == "stopped":
@@ -3194,6 +2660,8 @@ class ZapretApp(ctk.CTk):
                     token = self.runtime.request("manual", expected=token)
                 if token is not None:
                     self._bg(lambda n=name, t=token: self._apply_found(n, t))
+            elif self.auto_best:
+                self._notify("Авто-поиск", "Доступна только часть адресов. Частичный результат можно выбрать вручную.")
             else:
                 self._notify("Авто-поиск", "Рабочая стратегия не найдена.")
         self.refresh_status()
@@ -3216,8 +2684,8 @@ class ZapretApp(ctk.CTk):
         self._show_page("control")
         # реально применить: раньше кнопка только меняла выбор, и работающий
         # обход/служба оставались на старой стратегии (видно было по логам)
-        if self._managed_bypass_running():
-            token = self.runtime.request("service" if zc.service_running() else "manual")
+        if self._cached_bypass_running():
+            token = self.runtime.request("service" if self._cached_svc_running else "manual")
             self.log_msg(f"Применяю «{name}» к работающему обходу…")
             self._bg(lambda: self._switch_to(name, token))
         else:
@@ -3231,8 +2699,8 @@ class ZapretApp(ctk.CTk):
         self.strategy_var.set(name)
         self._on_strategy_pick()
         self.log_msg(f"Возвращаю последнюю полностью проверенную стратегию: «{name}».")
-        if self._managed_bypass_running():
-            token = self.runtime.request("service" if zc.service_running() else "manual")
+        if self._cached_bypass_running():
+            token = self.runtime.request("service" if self._cached_svc_running else "manual")
             self._bg(lambda: self._switch_to(name, token))
         else:
             self.on_start()
@@ -3261,8 +2729,10 @@ class ZapretApp(ctk.CTk):
         # Waiting for processes and service transitions must not block Tk.
         def cleanup():
             thread = getattr(self, "_auto_thread", None)
-            if thread:
-                thread.join()
+            if thread and thread.is_alive():
+                thread.join(timeout=5.0)
+                if thread.is_alive():
+                    errors.append("авто-поиск не завершился за 5 сек")
             self.runtime.close()
             try:
                 with self.runtime.lock:
@@ -3283,11 +2753,14 @@ class ZapretApp(ctk.CTk):
                     errors.append(str(exc))
         shutdown = threading.Thread(target=cleanup, daemon=True)
         shutdown.start()
+        deadline = time.monotonic() + 10.0
 
         def finish():
-            if shutdown.is_alive():
+            if shutdown.is_alive() and time.monotonic() < deadline:
                 self.after(100, finish)
                 return
+            if shutdown.is_alive():
+                errors.append("фоновое завершение превысило таймаут")
             if errors:
                 messagebox.showwarning("Завершение работы", "Не всё удалось остановить:\n" + "\n".join(errors))
             try:
@@ -3372,6 +2845,9 @@ def main():
     app = ZapretApp(autostart=("--autostart" in sys.argv))
     if copied:
         app.log_msg(f"Развёрнуто встроенных файлов: {len(copied)} (папка: {zc.BASE})")
+    for locked_path, err in zc.runtime_verify_errors():
+        app.log_msg(f"[!] Не удалось обновить файл {os.path.basename(locked_path)} "
+                    f"(возможно, занят работающей службой): {err}")
     app.mainloop()
 
 

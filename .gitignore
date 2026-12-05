@@ -25,6 +25,8 @@ logs/
 .pytest_cache/
 .ruff_cache/
 graphify-out/
+.codex/
+Zapret_Code_Review.pdf
 utils/*.broken
 utils/*.backup
 presets.json.backup

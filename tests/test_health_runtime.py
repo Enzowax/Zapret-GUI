@@ -357,6 +357,40 @@ def test_R4_failed_respawn_retries_and_retains_intent():
     assert delays == [5, 15, 45]
 
 
+def test_later_crash_retries_after_confirmed_recovery(monkeypatch):
+    app = app_stub()
+    app._restart_exhausted = app.runtime.token
+    monkeypatch.setattr(zc, "check_hosts", lambda hosts, *a: {h: (True, 1) for h in hosts})
+    run_watchdog(app, 2)
+    app._closing = False
+    app.proc = None
+    delays = []
+    app.runtime.wait = lambda token, delay: delays.append(delay) or True
+    app._watchdog_restart = lambda token: True
+    app._recover(False)
+    assert delays == [5]
+
+
+def test_partial_search_result_is_available_only_for_manual_selection():
+    app = app_stub(_auto_autoapply=True, _auto_completed=True)
+    app.tree.get_children = lambda: []
+    applied = []
+    app._apply_found = lambda name, token: applied.append(name)
+    app._search_results = [SearchResult("new", {"discord": 1}, 1, 3, 9, 1)]
+    app._auto_done()
+    assert not applied
+    assert app.auto_best == ("new", 1, 1)
+    assert app.cfg["strategy"] == "old"
+
+
+def test_refused_quick_fix_does_not_arm_autoapply():
+    app = app_stub(_stop_busy=True)
+    app.on_auto_start = MethodType(ui.ZapretApp.on_auto_start, app)
+    ui.ZapretApp.on_simple_fix(app)
+    assert not app.auto_running
+    assert not app._auto_autoapply
+
+
 def test_stop_invalidates_queued_transition_without_waiting_for_lock():
     runtime = RuntimeController("manual")
     old = runtime.token
