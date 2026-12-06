@@ -9,6 +9,7 @@ __pycache__/
 # Собранные / крупные / сторонние бинарники — раздаются через GitHub Releases
 ZapretControl*.exe
 ZapretControl*.zip
+ZapretControl*.zip.sha256
 TgWsProxy_windows.exe
 
 # Стратегии теперь в presets.json — .bat-файлы стратегий в репозитории не нужны

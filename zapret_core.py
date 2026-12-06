@@ -108,7 +108,7 @@ TELEGRAM_IP_RANGES = [
 ]
 
 # --- версия приложения и источник обновлений (GitHub) ---
-APP_VERSION = "2.47.2"
+APP_VERSION = "2.47.3"
 GITHUB_OWNER = "Enzowax"
 GITHUB_REPO = "Zapret-GUI"
 GITHUB_API_LATEST = (f"https://api.github.com/repos/{GITHUB_OWNER}/"
@@ -440,7 +440,7 @@ def substitute(argstr, gf_tcp, gf_udp):
                 '--lua-init=@"%LUA%wssize-retry.lua"')
         if mode == "ws-fake":
             opts += " --blob=gz:0x00000000"
-        profile = ("--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com "
+        profile = ("--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com,ytimg.com "
                    "--payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate "
                    "--in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello " + actions + " --new")
         s = s.replace("%YoutubeWSOptions%", opts if actions else "").replace("%YoutubeWSProfile%", profile if actions else "")
@@ -1365,11 +1365,12 @@ def diagnose():
         else "выключен — можно включить на «Управлении»")
 
     try:
-        hosts = AUTO_TARGETS["discord"] + ["www.youtube.com"]
+        hosts = AUTO_TARGETS["discord"] + ["www.youtube.com", "i.ytimg.com"]
         res = check_hosts(hosts, 3.0, attempts=1)
         failed = [h for h in hosts if not res[h][0]]
         add("TLS-соединения Discord и YouTube", "bad" if len(failed) == len(hosts) else "warn" if failed else "ok",
-            "Недоступны: " + ", ".join(failed) if failed else "Сайт, шлюз и CDN Discord, а также сайт YouTube доступны")
+            "Недоступны: " + ", ".join(failed) if failed
+            else "Сайт, шлюз и CDN Discord, а также YouTube и превью (ytimg) доступны")
     except Exception as exc:
         add("TLS-соединения Discord и YouTube", "warn", f"Ошибка проверки: {exc}")
 

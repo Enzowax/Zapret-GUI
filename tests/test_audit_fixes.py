@@ -333,3 +333,95 @@ def test_theme_change_applies_live_without_rebuild(monkeypatch):
     ui.ZapretApp._on_appearance_change(app, "Тёмная")
     assert rebuilt == []
     assert len(live_called) == 2
+
+
+def test_probe_retries_single_wssize_reset_and_rejects_persistent_reset(monkeypatch):
+    class FakeWriter:
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    class ChunkReader:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        async def read(self, n):
+            return self._chunks.pop(0) if self._chunks else b""
+
+    # 1) First connection reset (wssize_first_retry), second succeeds -> reliable!
+    calls = {"n": 0}
+
+    async def reset_once(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionResetError("wssize first retry")
+        return ChunkReader([b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nok"]), FakeWriter()
+
+    monkeypatch.setattr(measurements.asyncio, "open_connection", reset_once)
+    res = asyncio.run(measurements.probe("redirector.googlevideo.com", 1.5, 3, object()))
+    assert res.reliable is True
+    assert res.successes == 3
+    assert res.error is None
+    assert calls["n"] == 4  # 1 reset + 3 successes
+
+    # 2) Persistent ConnectionResetError (real DPI RST) still fails
+    async def reset_always(*a, **k):
+        raise ConnectionResetError("dpi rst")
+
+    monkeypatch.setattr(measurements.asyncio, "open_connection", reset_always)
+    res_fail = asyncio.run(measurements.probe("redirector.googlevideo.com", 1.5, 1, object()))
+    assert res_fail.reliable is False
+    assert res_fail.error == "ConnectionResetError"
+
+    # 3) Split chunked terminator across two reads and 204 No Content pass without hanging
+    class HangingAfterEndReader:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        async def read(self, n):
+            if self._chunks:
+                return self._chunks.pop(0)
+            await asyncio.sleep(5)
+            return b""
+
+    async def connect_split_chunked(*a, **k):
+        return HangingAfterEndReader([
+            b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r",
+            b"\n\r\n",
+        ]), FakeWriter()
+
+    monkeypatch.setattr(measurements.asyncio, "open_connection", connect_split_chunked)
+    res_chunk = asyncio.run(measurements.probe("i.ytimg.com", 0.5, 1, object()))
+    assert res_chunk.reliable is True
+
+    async def connect_204(*a, **k):
+        return HangingAfterEndReader([b"HTTP/1.1 204 No Content\r\n\r\n"]), FakeWriter()
+
+    monkeypatch.setattr(measurements.asyncio, "open_connection", connect_204)
+    res_204 = asyncio.run(measurements.probe("i.ytimg.com", 0.5, 1, object()))
+    assert res_204.reliable is True
+
+
+def test_youtube_ws_profile_covers_ytimg_thumbnails(monkeypatch):
+    rows = zc.load_presets()
+    monkeypatch.setattr(zc, "load_config", lambda: {"youtube_ws": "ws-disorder2"})
+    args = zc.build_args_str(rows[0]["args"], "off")
+    assert "--hostlist-domains=googlevideo.com,ytimg.com" in args
+
+
+def test_restart_bypass_safe_swallows_superseded():
+    ui = _load_ui()
+
+    def raise_superseded(token=None):
+        raise ui.Superseded("Операция отменена")
+
+    app = SimpleNamespace(_watchdog_restart=raise_superseded)
+    assert ui.ZapretApp._restart_bypass_safe(app, object()) is False

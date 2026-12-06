@@ -25,6 +25,7 @@ import re
 _PAYLOAD_CHECK_BYTES = 20 * 1024
 _CL_RE = re.compile(rb"(?im)^content-length:\s*(\d+)\s*$")
 _CHUNKED_RE = re.compile(rb"(?im)^transfer-encoding:\s*[^\r\n]*chunked")
+_STATUS_RE = re.compile(rb"^HTTP/\d+(?:\.\d+)?\s+(\d{3})")
 
 
 async def _verify_http_response(reader, writer, host, deadline):
@@ -35,7 +36,7 @@ async def _verify_http_response(reader, writer, host, deadline):
         f"GET / HTTP/1.1\r\n"
         f"Host: {host}\r\n"
         f"User-Agent: Mozilla/5.0\r\n"
-        f"Accept-Encoding: identity\r\n"
+        f"Accept-Encoding: gzip\r\n"
         f"Connection: close\r\n\r\n"
     ).encode("ascii")
     writer.write(request)
@@ -62,17 +63,26 @@ async def _verify_http_response(reader, writer, host, deadline):
         return
 
     headers = bytes(buf[:header_end])
-    body_read = len(buf) - (header_end + 4)
+    st_match = _STATUS_RE.match(headers)
+    if st_match:
+        code = int(st_match.group(1))
+        if 100 <= code < 200 or code in (204, 304):
+            return
+
+    initial_body = bytes(buf[header_end + 4:])
+    body_read = len(initial_body)
+    is_chunked = bool(_CHUNKED_RE.search(headers))
     cl_match = _CL_RE.search(headers)
     if cl_match:
         target = min(int(cl_match.group(1)), _PAYLOAD_CHECK_BYTES)
-    elif _CHUNKED_RE.search(headers):
-        if b"\r\n0\r\n\r\n" in buf[header_end + 4:] or buf[header_end + 4:].startswith(b"0\r\n\r\n"):
+    elif is_chunked:
+        if b"\r\n0\r\n\r\n" in initial_body or initial_body.startswith(b"0\r\n\r\n"):
             return
         target = _PAYLOAD_CHECK_BYTES
     else:
         target = _PAYLOAD_CHECK_BYTES
 
+    tail = initial_body[-16:]
     while body_read < target:
         rem = deadline - time.perf_counter()
         if rem <= 0:
@@ -81,8 +91,10 @@ async def _verify_http_response(reader, writer, host, deadline):
         if not chunk:
             break
         body_read += len(chunk)
-        if _CHUNKED_RE.search(headers) and (chunk.endswith(b"0\r\n\r\n") or b"\r\n0\r\n\r\n" in chunk):
-            break
+        if is_chunked:
+            tail = (tail + chunk)[-16:]
+            if b"\r\n0\r\n\r\n" in tail or tail.endswith(b"0\r\n\r\n") and body_read == len(tail):
+                break
 
 
 async def probe(host, timeout, samples, context, cancelled=lambda: False):
@@ -92,25 +104,45 @@ async def probe(host, timeout, samples, context, cancelled=lambda: False):
             error = "cancelled"
             break
         attempted += 1
-        writer = None
         start = time.perf_counter()
         deadline = start + timeout
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, 443, ssl=context, server_hostname=host), timeout)
-            handshake_ms = (time.perf_counter() - start) * 1000
-            if reader is not None and hasattr(writer, "write") and hasattr(writer, "drain"):
-                await _verify_http_response(reader, writer, host, deadline)
-            latencies.append(handshake_ms)
-        except (OSError, TimeoutError, ssl.SSLError) as exc:
-            error = type(exc).__name__
-        finally:
-            if writer is not None:
-                writer.close()
-                try:
-                    await asyncio.wait_for(writer.wait_closed(), min(timeout, 0.5))
-                except (OSError, TimeoutError, AttributeError):
-                    pass
+        # wssize_first_retry intentionally injects a TCP RST on the first TLS
+        # ClientHello to an uncached IP so the client reconnects with wssize.
+        # Retry once on transient connection reset within the sample deadline.
+        sample_error = None
+        for attempt_idx in range(2):
+            writer = None
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                sample_error = "TimeoutError"
+                break
+            try:
+                t0 = time.perf_counter()
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, 443, ssl=context, server_hostname=host), rem)
+                handshake_ms = (time.perf_counter() - t0) * 1000
+                if reader is not None and hasattr(writer, "write") and hasattr(writer, "drain"):
+                    await _verify_http_response(reader, writer, host, deadline)
+                latencies.append(handshake_ms)
+                sample_error = None
+                break
+            except (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError) as exc:
+                sample_error = type(exc).__name__
+                if attempt_idx == 0 and not cancelled() and (deadline - time.perf_counter()) > 0.35:
+                    continue
+                break
+            except (OSError, TimeoutError, ssl.SSLError) as exc:
+                sample_error = type(exc).__name__
+                break
+            finally:
+                if writer is not None:
+                    writer.close()
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), min(timeout, 0.5))
+                    except (OSError, TimeoutError, AttributeError):
+                        pass
+        if sample_error is not None:
+            error = sample_error
     return ProbeResult(attempted, len(latencies), statistics.median(latencies) if latencies else None,
                        error, time.time())
 

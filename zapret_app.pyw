@@ -639,7 +639,7 @@ class ZapretApp(ctk.CTk):
                      else "снова обрабатываются обходом."))
         if changed and self._cached_bypass_running():
             self.log_msg("Перезапуск обхода для применения исключений…")
-            self._bg(self._watchdog_restart)
+            self._bg(self._restart_bypass_safe)
 
     def _sites_load(self):
         domains = zc.read_user_domains()
@@ -669,7 +669,7 @@ class ZapretApp(ctk.CTk):
                                f"Сохранено доменов: {len(clean)}.\n"
                                "Перезапустить обход, чтобы применить сейчас?"):
             self.log_msg("[Свои сайты] перезапуск обхода для применения списка…")
-            self._bg(self._watchdog_restart)
+            self._bg(self._restart_bypass_safe)
 
     # -- страница: Авто-поиск --------------------------------------------- #
     def _build_auto_page(self):
@@ -829,7 +829,7 @@ class ZapretApp(ctk.CTk):
         token = self.runtime.request()
         self._invalidate_health()
         self.log_msg("[Диагностика] перезапуск обхода…")
-        self._bg(lambda: self._watchdog_restart(token))
+        self._bg(lambda: self._restart_bypass_safe(token))
 
     def on_stop_all_winws(self):
         """Аварийно завершить все winws.exe, включая чужие экземпляры."""
@@ -1456,6 +1456,13 @@ class ZapretApp(ctk.CTk):
         self.runtime.check(token)
         return self._managed_bypass_running() and all(ok for ok, _ in results.values())
 
+    def _restart_bypass_safe(self, token=None):
+        """Фоновый перезапуск обхода с безопасным подавлением Superseded."""
+        try:
+            return self._watchdog_restart(token)
+        except Superseded:
+            return False
+
     def _recover(self, switch, token=None):
         self._recovery_busy = True
         self.post(self._invalidate_health)
@@ -1853,12 +1860,18 @@ class ZapretApp(ctk.CTk):
         self._real_quit()
 
     def on_update_ipset(self):
+        if getattr(self, "_ipset_busy", False):
+            return
+        self._ipset_busy = True
         self.log_msg("Обновление ipset-all.txt…")
 
         def worker():
-            ok, msg = zc.update_ipset()
-            self.log_msg(msg)
-            self.post(self.refresh_status)
+            try:
+                ok, msg = zc.update_ipset()
+                self.log_msg(msg)
+                self.post(self.refresh_status)
+            finally:
+                self._ipset_busy = False
 
         self._bg(worker)
 
@@ -1979,35 +1992,41 @@ class ZapretApp(ctk.CTk):
             pass
 
     def on_update_lists(self, silent=False, restart_if_running=False, include_ipset=False):
+        if getattr(self, "_lists_busy", False):
+            return
         if self.auto_running or self._recovery_busy:
             self.log_msg("Обновление списков отложено до завершения проверки стратегий.")
             return
+        self._lists_busy = True
         token = self.runtime.token
         if not silent:
             self.log_msg("Обновление списков доменов из upstream…")
 
         def worker():
-            ok, msg = zc.update_lists()
-            self.log_msg(msg)
-            # планово обновляем и ipset-all (если фильтр не выключен вручную)
-            ipset_ok = False
-            if include_ipset and zc.ipset_enabled():
-                iok, imsg = zc.update_ipset()
-                self.log_msg(imsg)
-                ipset_ok = iok
-            self.post(self._refresh_lists_label)
-            self.post(self.refresh_status)
-            if ok or ipset_ok:
-                self._notify("Списки обновлены",
-                             "Списки сайтов" + (" и IPSet" if ipset_ok else "")
-                             + " для обхода обновлены.")
-                if restart_if_running and (
-                        (self.proc and self.proc.poll() is None) or zc.service_running()):
-                    self.log_msg("Перезапуск обхода для применения обновлений…")
-                    restart_token = self.runtime.request(expected=token)
-                    if restart_token is not None:
-                        self.post(self._invalidate_health)
-                        self._watchdog_restart(restart_token)
+            try:
+                ok, msg = zc.update_lists()
+                self.log_msg(msg)
+                # планово обновляем и ipset-all (если фильтр не выключен вручную)
+                ipset_ok = False
+                if include_ipset and zc.ipset_enabled():
+                    iok, imsg = zc.update_ipset()
+                    self.log_msg(imsg)
+                    ipset_ok = iok
+                self.post(self._refresh_lists_label)
+                self.post(self.refresh_status)
+                if ok or ipset_ok:
+                    self._notify("Списки обновлены",
+                                 "Списки сайтов" + (" и IPSet" if ipset_ok else "")
+                                 + " для обхода обновлены.")
+                    if restart_if_running and (
+                            (self.proc and self.proc.poll() is None) or zc.service_running()):
+                        self.log_msg("Перезапуск обхода для применения обновлений…")
+                        restart_token = self.runtime.request(expected=token)
+                        if restart_token is not None:
+                            self.post(self._invalidate_health)
+                            self._restart_bypass_safe(restart_token)
+            finally:
+                self._lists_busy = False
 
         self._bg(worker)
 
