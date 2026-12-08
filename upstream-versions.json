@@ -55,7 +55,8 @@
     ],
     "local_patches": [
       "Load only each preset's referenced binary resources using winws2 --blob"
-    ]
+    ],
+    "engine_bundle": "bol-van/zapret-win-bundle (zapret2 v1.0.8, 93fbe9af)"
   },
   "tgproxy": {
     "repository": "Flowseal/tg-ws-proxy",
@@ -121,13 +122,13 @@
     "lua/quic-upgrade.lua": "3442b4a6a2cf17231750ea679a46f3f555a664f53b8fbf7d1b4cfb9b6d23c6b1",
     "lua/wssize-compensate.lua": "c35f447284eca0c3f17ac8520e004ef88230a74be3863e5dd6ece2d9a8e7b02a",
     "lua/wssize-retry.lua": "e4b9c19ce54f1ff5a6e8cd775147fc6e43d8bfeb6f1865210ee67a264a67608e",
-    "lua/zapret-antidpi.lua": "e4e07321921e8f28d2e93844d51674eddff19901d04f8f659ae06d589edd7ce7",
-    "lua/zapret-lib.lua": "030c92f6b42d98348c4f7d2ffa1a27af6743baa0bb38fa45cc0a08d6b02ea150",
+    "lua/zapret-antidpi.lua": "ff6165a12d37915a98caef6462fe5bdd0138e567e447d1f65e33b5bb4e398424",
+    "lua/zapret-lib.lua": "79046853613128d8fcba19921a90ec91187f877ead6b893b155c1d7f7804e74e",
     "bin/quic_initial_www_google_com_2.bin": "0a396c1cc4114927e543a708cb674cffcf8d88147df5f4871fd7d83d4a3fc1cd",
     "bin/quic_initial_www_google_com_3.bin": "790ebc8b60f2cf0c84ba6ed3c8ab2573353e4771fb44cb43185b7ef9ba372ce8",
     "bin/tls_clienthello_www_google_com_2.bin": "b307219d4729ca5b2a7de8b905fb896356b29d86163dd6eef06a4c0ea269cf55",
     "bin/tls_clienthello_www_google_com_3.bin": "05e92aa4d8648b0a9ed29cbab02cb9ac495cb84c07b321715207c13c80489cbc",
-    "bin/winws2.exe": "9f25492575ff7c3f9e0d6211daac85704c309a0ca695423f0276d9ebde3156aa",
+    "bin/winws2.exe": "9118b6b67c9f666f22c86f79323937b8f0d79f4358f1eec96f6c00cbdd61bed6",
     "lists/ipset-all.txt": "63823a2023139b764f93338ffba5836ad92c8c4f5b114205912d710d09a592ab"
   }
 }

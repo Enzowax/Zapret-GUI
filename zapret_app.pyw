@@ -831,6 +831,21 @@ class ZapretApp(ctk.CTk):
         self.log_msg("[Диагностика] перезапуск обхода…")
         self._bg(lambda: self._restart_bypass_safe(token))
 
+    def on_clear_discord_cache(self):
+        if not messagebox.askyesno(
+                "Очистить кэш Discord",
+                "Discord (Stable / PTB / Canary) будет закрыт, а папки Cache, "
+                "Code Cache и GPUCache очищены. Продолжить?"):
+            return
+
+        def worker():
+            ok, msg = zc.clear_discord_cache()
+            self.log_msg(f"[Кэш Discord] {msg}")
+            self.post(lambda: (messagebox.showinfo if ok else messagebox.showwarning)(
+                "Кэш Discord", msg))
+
+        self._bg(worker)
+
     def on_stop_all_winws(self):
         """Аварийно завершить все winws.exe, включая чужие экземпляры."""
         if self._stop_busy:
@@ -1310,6 +1325,26 @@ class ZapretApp(ctk.CTk):
         self.game_udp_var.set(udp)
         self.log_msg(f"Порты игрового фильтра: TCP {tcp}, UDP {udp}. "
                      "Перезапустите обход, чтобы применить.")
+
+    def _on_ipset_seg(self, value):
+        mode = {"Список": "loaded", "Выкл": "none", "Все": "any"}.get(value, "loaded")
+        ok, msg = zc.set_ipset_mode(mode)
+        self.log_msg(msg)
+        if not ok:
+            messagebox.showwarning("IPSet-фильтр", msg)
+            cur = {"loaded": "Список", "none": "Выкл", "any": "Все"}.get(zc.get_ipset_mode(), "Список")
+            try:
+                self.ipset_seg.set(cur)
+            except Exception:
+                pass
+        self.refresh_status()
+
+    def _on_fake_change(self, kind, filename):
+        try:
+            _ok, msg = zc.replace_active_fake(kind, filename)
+            self.log_msg(msg)
+        except Exception as exc:
+            messagebox.showerror("Активные UDP-фейки", str(exc))
 
     def _on_update_toggle(self):
         en = bool(self.update_switch.get())
@@ -1869,11 +1904,23 @@ class ZapretApp(ctk.CTk):
             try:
                 ok, msg = zc.update_ipset()
                 self.log_msg(msg)
+                if ok:
+                    self.post(lambda: self._sync_ipset_seg())
                 self.post(self.refresh_status)
             finally:
                 self._ipset_busy = False
 
         self._bg(worker)
+
+    def _sync_ipset_seg(self):
+        seg = self._widget_alive("ipset_seg")
+        if seg is not None:
+            cur = {"loaded": "Список", "none": "Выкл", "any": "Все"}.get(
+                zc.get_ipset_mode(), "Список")
+            try:
+                seg.set(cur)
+            except Exception:
+                pass
 
     # -- здоровье обхода -------------------------------------------------- #
     def on_health_check(self):
@@ -2308,6 +2355,30 @@ class ZapretApp(ctk.CTk):
                       else "Запасной Cloudflare-прокси выключен (меньше обрывов, "
                            "если прямые соединения работают)."))
         self._tg_restart()
+
+    def _on_tg_h2_toggle(self):
+        on = bool(self.tg_h2_switch.get())
+        zc.tg_set_h2_media(on)
+        self.log_msg("HTTP/2 мультиплексирование медиа Telegram-прокси: "
+                     + ("включено." if on else "выключено."))
+        self._tg_restart()
+
+    def on_tg_apply_advanced(self):
+        try:
+            domains = zc.tg_set_cfproxy_domains(self.tg_cf_domains_var.get())
+            workers = zc.tg_set_cfproxy_workers(self.tg_cf_workers_var.get())
+            dc_ip = zc.tg_set_dc_ip(self.tg_dc_ip_var.get())
+        except ValueError as exc:
+            messagebox.showwarning("Параметры Telegram-прокси", str(exc))
+            return
+        self.tg_cf_domains_var.set(", ".join(domains))
+        self.tg_cf_workers_var.set(", ".join(workers))
+        self.tg_dc_ip_var.set(", ".join(dc_ip))
+        self.log_msg(
+            f"Параметры Telegram-прокси сохранены (CF-доменов: {len(domains)}, "
+            f"Workers: {len(workers)}, DC→IP: {', '.join(dc_ip)}).")
+        if zc.tg_proxy_running():
+            self._tg_restart()
 
     def _on_doh_toggle(self):
         on = bool(self.doh_switch.get())

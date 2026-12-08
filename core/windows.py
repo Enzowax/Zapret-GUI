@@ -10,6 +10,7 @@ _SC_MANAGER_CONNECT = 0x0001
 _SERVICE_QUERY_STATUS = 0x0004
 _SERVICE_RUNNING = 4
 _ERROR_SERVICE_DOES_NOT_EXIST = 1060
+_ERROR_ACCESS_DENIED = 5
 
 
 class _SERVICE_STATUS(ctypes.Structure):
@@ -53,8 +54,8 @@ def query_services_win32(names):
                     err = ctypes.get_last_error()
                     if err == _ERROR_SERVICE_DOES_NOT_EXIST:
                         out[name] = "absent"
-                    else:
-                        return None
+                    elif err == _ERROR_ACCESS_DENIED:
+                        out[name] = "stopped"
                     continue
                 try:
                     if adv.QueryServiceStatus(svc, ctypes.byref(status)):
@@ -111,3 +112,48 @@ def same_path(a, b):
         return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
     except Exception:
         return False
+
+
+def get_system_proxy():
+    """Проверить системный прокси Windows (HKCU Internet Settings).
+    -> (enabled: bool, server: str)."""
+    if os.name != "nt":
+        return False, ""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            try:
+                enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            except OSError:
+                enabled = 0
+            if not enabled:
+                return False, ""
+            try:
+                server, _ = winreg.QueryValueEx(key, "ProxyServer")
+            except OSError:
+                server = ""
+            return True, str(server or "").strip()
+    except Exception:
+        return False, ""
+
+
+def is_onedrive_path(path):
+    """True, если путь находится внутри папки OneDrive (синхронизация мешает winws2)."""
+    try:
+        norm = os.path.normcase(os.path.abspath(path))
+    except Exception:
+        return False
+    for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        od = os.environ.get(var)
+        if not od:
+            continue
+        try:
+            od_norm = os.path.normcase(os.path.abspath(od))
+        except Exception:
+            continue
+        if norm == od_norm or norm.startswith(od_norm + os.sep):
+            return True
+    return False

@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -444,3 +445,126 @@ def test_restart_bypass_safe_swallows_superseded():
 
     app = SimpleNamespace(_watchdog_restart=raise_superseded)
     assert ui.ZapretApp._restart_bypass_safe(app, object()) is False
+
+
+def test_ipset_mode_switch_and_backup_preservation(tmp_path, monkeypatch):
+    lists_dir = tmp_path / "lists"
+    lists_dir.mkdir()
+    ipset = lists_dir / "ipset-all.txt"
+    ipset.write_text("1.1.1.0/24\n8.8.8.0/24\n", encoding="utf-8")
+    monkeypatch.setattr(zc, "LISTS", str(lists_dir) + os.sep)
+    monkeypatch.setattr(zc, "IPSET_FILE", str(ipset))
+
+    assert zc.get_ipset_mode() == "loaded"
+    ok, _ = zc.set_ipset_mode("none")
+    assert ok and zc.get_ipset_mode() == "none"
+    assert (lists_dir / "ipset-all.txt.backup").read_text(encoding="utf-8").startswith("1.1.1.0/24")
+
+    ok, _ = zc.set_ipset_mode("any")
+    assert ok and zc.get_ipset_mode() == "any"
+    # Backup must still contain the real loaded list, not the 'none' stub!
+    assert (lists_dir / "ipset-all.txt.backup").read_text(encoding="utf-8").startswith("1.1.1.0/24")
+
+    ok, _ = zc.set_ipset_mode("loaded")
+    assert ok and zc.get_ipset_mode() == "loaded"
+    assert "8.8.8.0/24" in ipset.read_text(encoding="utf-8")
+
+
+def test_replace_active_fake_and_verify_runtime_protection(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_a = bin_dir / "quic_initial_www_google_com.bin"
+    fake_b = bin_dir / "stun2.bin"
+    active = bin_dir / "ACTIVE_DISCORD_UDP.bin"
+    fake_a.write_bytes(b"FAKE_A_PAYLOAD")
+    fake_b.write_bytes(b"FAKE_B_PAYLOAD")
+    active.write_bytes(b"FAKE_A_PAYLOAD")
+
+    cfg_path = tmp_path / "app_config.json"
+    monkeypatch.setattr(zc, "BASE", str(tmp_path))
+    monkeypatch.setattr(zc, "BIN", str(bin_dir) + os.sep)
+    monkeypatch.setattr(zc, "CONFIG_FILE", str(cfg_path))
+    zc._config_store.invalidate()
+
+    assert zc.get_active_fakes()["discord"] == "quic_initial_www_google_com.bin"
+    ok, _ = zc.replace_active_fake("discord", "stun2.bin")
+    assert ok
+    assert active.read_bytes() == b"FAKE_B_PAYLOAD"
+    assert zc.get_active_fakes()["discord"] == "stun2.bin"
+
+    # verify_runtime must NOT overwrite user-selected custom fake
+    meipass = tmp_path / "meipass"
+    (meipass / "bin").mkdir(parents=True)
+    (meipass / "bin" / "ACTIVE_DISCORD_UDP.bin").write_bytes(b"DEFAULT_PAYLOAD")
+    monkeypatch.setattr(zc, "_meipass", lambda: str(meipass))
+    zc.verify_runtime()
+    assert active.read_bytes() == b"FAKE_B_PAYLOAD"
+
+
+def test_clear_discord_cache_only_removes_cache_dirs(tmp_path):
+    disc = tmp_path / "discord"
+    for sub in ("Cache", "Code Cache", "GPUCache", "Local Storage"):
+        d = disc / sub
+        d.mkdir(parents=True)
+        (d / "data.bin").write_bytes(b"x")
+
+    ok, msg = zc.clear_discord_cache(appdata_dir=str(tmp_path))
+    assert ok and "Discord" in msg
+    assert not (disc / "Cache").exists()
+    assert not (disc / "Code Cache").exists()
+    assert not (disc / "GPUCache").exists()
+    assert (disc / "Local Storage" / "data.bin").exists()
+
+
+def test_tg_advanced_config_and_bind_error_diagnostics(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "app_config.json"
+    monkeypatch.setattr(zc, "CONFIG_FILE", str(cfg_path))
+    zc._config_store.invalidate()
+
+    zc.tg_set_h2_media(False)
+    assert zc.tg_get_h2_media() is False
+    assert zc.tg_set_cfproxy_domains("proxy1.example.com, proxy2.example.com") == [
+        "proxy1.example.com", "proxy2.example.com",
+    ]
+    assert zc.tg_set_cfproxy_workers("w1.workers.dev") == ["w1.workers.dev"]
+    assert zc.tg_set_dc_ip("4:149.154.167.220") == ["4:149.154.167.220"]
+
+    with pytest.raises(ValueError):
+        zc.tg_set_dc_ip("not-a-dc-entry")
+
+    err_busy = OSError("in use")
+    err_busy.winerror = 10048
+    assert "занят" in zc._format_tg_start_error(err_busy)
+    err_perm = OSError("denied")
+    err_perm.winerror = 10013
+    assert "Нет прав" in zc._format_tg_start_error(err_perm)
+    err_addr = OSError("addr")
+    err_addr.winerror = 10049
+    assert "127.0.0.1" in zc._format_tg_start_error(err_addr)
+
+
+def test_diagnose_detects_proxy_onedrive_adguard_and_hosts(tmp_path, monkeypatch):
+    hosts_file = tmp_path / "hosts"
+    hosts_file.write_text("# comment\n127.0.0.1 www.youtube.com\n", encoding="utf-8")
+    monkeypatch.setattr(zc, "HOSTS_FILE", str(hosts_file))
+    monkeypatch.setattr(zc, "is_admin", lambda: True)
+    monkeypatch.setattr(zc._core_windows, "query_services_win32", lambda names: {
+        n: ("running" if n == "BFE" else "absent") for n in names
+    })
+    monkeypatch.setattr(zc._core_windows, "get_system_proxy", lambda: (True, "127.0.0.1:8080"))
+    monkeypatch.setattr(zc._core_windows, "is_onedrive_path", lambda p: True)
+    monkeypatch.setattr(zc, "running_engines", lambda: ["winws2.exe"])
+    monkeypatch.setattr(zc, "tcp_timestamps_enabled", lambda: True)
+    monkeypatch.setattr(zc, "run_hidden", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout='"AdguardSvc.exe","123","Console","1","10 K"\n', stderr=""
+    ))
+    monkeypatch.setattr(zc, "tg_proxy_running", lambda: False)
+    monkeypatch.setattr(zc, "_port_in_use", lambda p: False)
+    monkeypatch.setattr(zc, "doh_status", lambda: {"enabled": True, "provider": "cloudflare"})
+    monkeypatch.setattr(zc, "check_hosts", lambda hosts, *a, **k: {h: (True, 10.0) for h in hosts})
+
+    titles = {it["title"]: it for it in zc.diagnose()}
+    assert "AdGuard (AdguardSvc.exe)" in titles
+    assert "Системный прокси Windows" in titles and "127.0.0.1:8080" in titles["Системный прокси Windows"]["detail"]
+    assert "Папка OneDrive" in titles
+    assert "Файл hosts (YouTube)" in titles

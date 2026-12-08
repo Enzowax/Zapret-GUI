@@ -170,6 +170,24 @@ def build_control_page(app):
         app._enable_clipboard(entry)
     app._btn(box, "Применить", app._on_game_ports_apply, width=110).pack(side="left", padx=4)
 
+    fake_files = zc.list_active_fake_candidates()
+    if fake_files:
+        cur_fakes = zc.get_active_fakes()
+        c = app._card_row(p, "🎭", "Активные UDP-фейки",
+                          "Замена пакетов-приманок для Discord Voice и GameFilter UDP (Flowseal 2.0)")
+        box = ctk.CTkFrame(c, fg_color="transparent")
+        box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
+        app.fake_discord_var = ctk.StringVar(
+            value=cur_fakes.get("discord") if cur_fakes.get("discord") in fake_files else fake_files[0])
+        app.fake_game_var = ctk.StringVar(
+            value=cur_fakes.get("game") if cur_fakes.get("game") in fake_files else fake_files[0])
+        ctk.CTkLabel(box, text="Discord", font=(FONT, 11), text_color=MUTED).pack(side="left", padx=(2, 4))
+        app._menu(box, fake_files, app.fake_discord_var,
+                  lambda v: app._on_fake_change("discord", v), width=175).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(box, text="Игры", font=(FONT, 11), text_color=MUTED).pack(side="left", padx=(2, 4))
+        app._menu(box, fake_files, app.fake_game_var,
+                  lambda v: app._on_fake_change("game", v), width=175).pack(side="left")
+
     c = app._card_row(p, "🚀", "Автозапуск обхода",
                       "Запускать обход при старте приложения")
     app.autostart_switch = app._cfg_switch(
@@ -198,11 +216,17 @@ def build_control_page(app):
     if _doh["enabled"]:
         app.doh_switch.select()
 
-    c = app._card_row(p, "🌐", "IPSet-фильтр", "Текущее состояние списка IP")
-    app.ipset_label = ctk.CTkLabel(c, text="…", font=(FONT, 12), text_color=MUTED)
-    app.ipset_label.grid(row=0, column=2, rowspan=2, padx=(0, 8), pady=12, sticky="e")
-    app._btn(c, "Обновить", app.on_update_ipset, width=110).grid(
-        row=0, column=3, rowspan=2, padx=14, pady=12)
+    c = app._card_row(p, "🌐", "IPSet-фильтр",
+                      "Список IP для обхода: Список (loaded), Выкл (none) или Все (any)")
+    box = ctk.CTkFrame(c, fg_color="transparent")
+    box.grid(row=0, column=2, rowspan=2, padx=14, pady=12)
+    app.ipset_label = ctk.CTkLabel(box, text="…", font=(FONT, 11), text_color=MUTED)
+    app.ipset_label.pack(side="left", padx=(0, 8))
+    app.ipset_seg = app._seg(box, ["Список", "Выкл", "Все"], command=app._on_ipset_seg)
+    app.ipset_seg.pack(side="left", padx=(0, 8))
+    app.ipset_seg.set({"loaded": "Список", "none": "Выкл", "any": "Все"}.get(
+        zc.get_ipset_mode(), "Список"))
+    app._btn(box, "Обновить", app.on_update_ipset, width=105).pack(side="left")
 
     c = app._card_row(p, "📃", "Списки доменов",
                       "Встроенные списки сайтов (Discord, YouTube и др.)")

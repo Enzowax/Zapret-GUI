@@ -108,7 +108,7 @@ TELEGRAM_IP_RANGES = [
 ]
 
 # --- версия приложения и источник обновлений (GitHub) ---
-APP_VERSION = "2.47.3"
+APP_VERSION = "2.48.0"
 GITHUB_OWNER = "Enzowax"
 GITHUB_REPO = "Zapret-GUI"
 GITHUB_API_LATEST = (f"https://api.github.com/repos/{GITHUB_OWNER}/"
@@ -121,14 +121,24 @@ CONFLICTING_SERVICES = ["GoodbyeDPI", "discordfix_zapret", "winws1", "winws2"]
 # winws.exe и ZapretControl.exe сюда НЕ входят — это мы сами.
 DPI_CONFLICT_PROCS = ["goodbyedpi.exe", "byedpi.exe", "ciadpi.exe",
                       "spoofdpi.exe", "zapret.exe"]
-# Сетевые «оптимизаторы»/драйверы, известные конфликтами с WinDivert.
+# Сетевые «оптимизаторы»/драйверы, известные конфликтами с WinDivert (Flowseal 2.0).
 NIC_CONFLICT = {
     "SmartByteNetworkService": "SmartByte (Dell)",
     "KillerNetworkService": "Killer Networking",
     "Killer Analytics Service": "Killer Analytics",
     "RivetNetworking": "Rivet/Killer",
     "cFosSpeed": "cFosSpeed",
+    "ICNS": "Intel Connectivity Network Service",
+    "Intel(R) Connectivity Network Service": "Intel Connectivity Network Service",
+    "TracSrvWrapper": "Check Point VPN",
+    "EPWD": "Check Point Endpoint",
+    "HappService": "Happ VPN",
 }
+ACTIVE_FAKE_TARGETS = {
+    "discord": "ACTIVE_DISCORD_UDP.bin",
+    "game": "ACTIVE_GAME_UDP.bin",
+}
+TG_DEFAULT_DC_IP = ["2:149.154.167.220", "4:149.154.167.220"]
 
 # Цели авто-поиска. Проверяется TLS-рукопожатие с нужным SNI.
 AUTO_TARGETS = {
@@ -234,6 +244,15 @@ def verify_runtime():
     if not src or not os.path.isdir(src):
         return []
     fixed = []
+    try:
+        custom_fakes = load_config().get("custom_fakes") or {}
+    except Exception:
+        custom_fakes = {}
+    protected_fakes = {
+        ACTIVE_FAKE_TARGETS[k].lower()
+        for k, v in custom_fakes.items()
+        if k in ACTIVE_FAKE_TARGETS and isinstance(v, str) and v.strip()
+    }
     for sub in INTEGRITY_SUBDIRS:
         s = os.path.join(src, sub)
         d = os.path.join(BASE, sub)
@@ -242,6 +261,8 @@ def verify_runtime():
         for name in os.listdir(s):
             sp, dp = os.path.join(s, name), os.path.join(d, name)
             if not os.path.isfile(sp):
+                continue
+            if sub == "bin" and name.lower() in protected_fakes and os.path.isfile(dp):
                 continue
             try:
                 if (not os.path.isfile(dp)) or _sha256(sp) != _sha256(dp):
@@ -724,6 +745,21 @@ def set_update_enabled(enabled):
         os.remove(UPDATE_FLAG)
 
 
+def get_ipset_mode():
+    """Текущий режим IPSet-фильтра (совместимо с Flowseal service.bat):
+    'loaded' | 'none' | 'any'."""
+    try:
+        with open(IPSET_FILE, encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+    except FileNotFoundError:
+        return "none"
+    if not lines:
+        return "any"
+    if len(lines) == 1 and lines[0] == "203.0.113.113/32":
+        return "none"
+    return "loaded"
+
+
 def get_ipset_status():
     try:
         with open(IPSET_FILE, encoding="utf-8", errors="replace") as f:
@@ -735,6 +771,88 @@ def get_ipset_status():
     if len(lines) == 1 and lines[0].strip() == "203.0.113.113/32":
         return "none (выкл.)"
     return f"loaded ({len(lines)} строк)"
+
+
+def set_ipset_mode(mode):
+    """Переключить режим IPSet-фильтра: 'loaded', 'none' или 'any'.
+    При переходе из 'loaded' сохраняет ipset-all.txt.backup. -> (ok, msg)."""
+    if mode not in ("loaded", "none", "any"):
+        raise ValueError(f"Неизвестный режим IPSet: {mode}")
+    cur = get_ipset_mode()
+    backup = IPSET_FILE + ".backup"
+    os.makedirs(LISTS, exist_ok=True)
+    if mode == cur and os.path.exists(IPSET_FILE):
+        return True, f"IPSet уже в режиме {mode}."
+    if cur == "loaded" and os.path.isfile(IPSET_FILE):
+        shutil.copy2(IPSET_FILE, backup)
+    if mode == "none":
+        _atomic_write(IPSET_FILE, b"203.0.113.113/32\n")
+        return True, "IPSet-фильтр: выключен (none). Перезапустите обход, чтобы применить."
+    if mode == "any":
+        _atomic_write(IPSET_FILE, b"")
+        return True, "IPSet-фильтр: все IP (any). Перезапустите обход, чтобы применить."
+    # mode == "loaded"
+    if os.path.isfile(backup):
+        with open(backup, "rb") as f:
+            raw = f.read()
+        lines = [ln.strip() for ln in raw.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        if lines and not (len(lines) == 1 and lines[0] == "203.0.113.113/32"):
+            _atomic_write(IPSET_FILE, raw)
+            return True, f"IPSet-фильтр: список восстановлен ({len(lines)} строк). Перезапустите обход."
+    return False, "Нет резервной копии списка IPSet — нажмите «Обновить»."
+
+
+def list_active_fake_candidates():
+    """Список доступных .bin-фейков в bin/ (кроме ACTIVE_*.bin)."""
+    if not os.path.isdir(BIN):
+        return []
+    return sorted(
+        name for name in os.listdir(BIN)
+        if name.lower().endswith(".bin") and not name.upper().startswith("ACTIVE_")
+        and os.path.isfile(os.path.join(BIN, name))
+    )
+
+
+def get_active_fakes():
+    """Определить, какие .bin-фейки сейчас активны для Discord UDP и GameFilter UDP."""
+    candidates = list_active_fake_candidates()
+    by_hash = {}
+    for name in candidates:
+        try:
+            by_hash.setdefault(_sha256(os.path.join(BIN, name)), name)
+        except Exception:
+            pass
+    out = {}
+    for kind, target in ACTIVE_FAKE_TARGETS.items():
+        path = os.path.join(BIN, target)
+        if not os.path.isfile(path):
+            out[kind] = ""
+            continue
+        try:
+            out[kind] = by_hash.get(_sha256(path), "(свой файл)")
+        except Exception:
+            out[kind] = ""
+    return out
+
+
+def replace_active_fake(kind, filename):
+    """Заменить ACTIVE_DISCORD_UDP.bin или ACTIVE_GAME_UDP.bin выбранным фейком из bin/."""
+    if kind not in ACTIVE_FAKE_TARGETS:
+        raise ValueError(f"Неизвестный тип фейка: {kind}")
+    if (not isinstance(filename, str) or os.path.basename(filename) != filename
+            or not filename.lower().endswith(".bin") or filename.upper().startswith("ACTIVE_")):
+        raise ValueError("Недопустимое имя файла фейка")
+    src = os.path.join(BIN, filename)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"Файл фейка не найден: {filename}")
+    dst = os.path.join(BIN, ACTIVE_FAKE_TARGETS[kind])
+    with open(src, "rb") as f:
+        data = f.read()
+    _atomic_write(dst, data)
+    custom = dict(load_config().get("custom_fakes") or {})
+    custom[kind] = filename
+    update_config({"custom_fakes": custom})
+    return True, f"Фейк {kind.upper()} заменён на {filename}. Перезапустите обход, чтобы применить."
 
 
 def ipset_enabled():
@@ -825,9 +943,18 @@ def _validate_config(cfg):
             raise ValueError(f"Неверный тип настройки: {key}")
     for key in ("auto_fast", "auto_recovery", "auto_research_on_fail", "autostart_bypass",
                 "first_run_done", "minimize_to_tray", "notifications", "svc_stopped_for_search",
-                "doh_enabled", "doh_pending", "lists_auto_update", "tg_cfproxy", "autostart_proxy"):
+                "doh_enabled", "doh_pending", "lists_auto_update", "tg_cfproxy", "tg_h2_media",
+                "autostart_proxy"):
         if key in cfg and type(cfg[key]) is not bool:
             raise ValueError(f"Настройка {key} должна быть логической")
+    for key in ("tg_cfproxy_domains", "tg_cfproxy_workers", "tg_dc_ip"):
+        if key in cfg and (not isinstance(cfg[key], list) or not all(isinstance(x, str) for x in cfg[key])):
+            raise ValueError(f"Настройка {key} должна быть списком строк")
+    if "custom_fakes" in cfg and (
+            not isinstance(cfg["custom_fakes"], dict)
+            or any(k not in ACTIVE_FAKE_TARGETS or not isinstance(v, str)
+                   for k, v in cfg["custom_fakes"].items())):
+        raise ValueError("Неверный формат custom_fakes")
     for key in ("accent_name", "last_working_strategy", "defaults_version", "resume_after_update"):
         if key in cfg and not isinstance(cfg[key], str):
             raise ValueError(f"Неверный тип настройки: {key}")
@@ -1096,7 +1223,7 @@ def update_ipset():
             raise ValueError("получен пустой IPSet")
         for entry in entries:
             ipaddress.ip_network(entry, strict=False)
-        if os.path.exists(IPSET_FILE):
+        if os.path.exists(IPSET_FILE) and get_ipset_mode() == "loaded":
             shutil.copy2(IPSET_FILE, IPSET_FILE + ".backup")
         _atomic_write(IPSET_FILE, data)
         n = len(entries)
@@ -1340,10 +1467,40 @@ def diagnose():
         "не запущены" if not found_proc else "запущены: " + ", ".join(found_proc),
         None if not found_proc else "stop_conflicts")
 
+    if "adguardsvc.exe" in running_names:
+        add("AdGuard (AdguardSvc.exe)", "warn",
+            "Запущен сервис AdGuard — известен конфликтами с Discord (Flowseal #417). "
+            "Добавьте Discord и winws2.exe в исключения AdGuard.")
+
+    proxy_on, proxy_srv = _core_windows.get_system_proxy()
+    if proxy_on:
+        add("Системный прокси Windows", "warn",
+            f"Включён системный прокси ({proxy_srv or 'без адреса'}) — может мешать обходу, "
+            "Discord/YouTube и обновлению списков.")
+
     if not BASE.isascii():
         add("Путь к папке программы", "warn",
             "Путь содержит кириллицу — winws2 (Cygwin) и служба Windows могут работать нестабильно. "
             "Рекомендуется перенести папку в путь из латиницы (например, C:\\Zapret).")
+
+    if _core_windows.is_onedrive_path(BASE):
+        add("Папка OneDrive", "warn",
+            "Программа запущена из папки OneDrive — синхронизация блокирует файлы и мешает winws2. "
+            "Перенесите папку в локальный каталог (например, C:\\Zapret).")
+
+    try:
+        if os.path.isfile(HOSTS_FILE):
+            with open(HOSTS_FILE, encoding="utf-8", errors="replace") as hf:
+                yt_hosts = any(
+                    ("youtube.com" in ln.lower() or "youtu.be" in ln.lower())
+                    for ln in hf.read().splitlines()
+                    if ln.strip() and not ln.lstrip().startswith("#")
+                )
+            if yt_hosts:
+                add("Файл hosts (YouTube)", "warn",
+                    "В системном hosts найдены записи для youtube.com / youtu.be — они могут ломать YouTube.")
+    except Exception:
+        pass
 
     nic = [label for svc, label in NIC_CONFLICT.items() if _svc_exists(svc)]
     add("Сетевые оптимизаторы", "ok" if not nic else "warn",
@@ -1425,6 +1582,43 @@ def apply_fix(key):
     if key == "stop_all_winws":
         return stop_all_winws()
     return ""
+
+
+def clear_discord_cache(appdata_dir=None):
+    """Закрыть клиенты Discord и очистить их кэш (Cache, Code Cache, GPUCache),
+    как в Flowseal service.bat. Возвращает (ok, сообщение)."""
+    base = appdata_dir or os.environ.get("APPDATA", "")
+    if not base or not os.path.isdir(base):
+        return False, "Не найдена папка %APPDATA%."
+    clients = (
+        ("Discord.exe", "Discord", "discord"),
+        ("DiscordPTB.exe", "Discord PTB", "discordptb"),
+        ("DiscordCanary.exe", "Discord Canary", "discordcanary"),
+        ("DiscordDevelopment.exe", "Discord Development", "discorddevelopment"),
+    )
+    found = []
+    cleared = 0
+    errors = []
+    for proc_name, label, folder in clients:
+        cdir = os.path.join(base, folder)
+        if not os.path.isdir(cdir):
+            continue
+        found.append(label)
+        if appdata_dir is None:
+            run_hidden(["taskkill", "/IM", proc_name, "/F"])
+        for sub in ("Cache", "Code Cache", "GPUCache"):
+            target = os.path.join(cdir, sub)
+            if os.path.isdir(target):
+                try:
+                    shutil.rmtree(target)
+                    cleared += 1
+                except Exception as exc:
+                    errors.append(f"{label}/{sub}: {exc}")
+    if not found:
+        return False, "Установки Discord в %APPDATA% не найдены."
+    if errors:
+        return False, f"Очищено папок: {cleared}, ошибки: {'; '.join(errors[:3])}"
+    return True, f"Кэш очищен для {', '.join(found)} (удалено папок: {cleared}). Запустите Discord снова."
 
 
 # --------------------------------------------------------------------------- #
@@ -1540,6 +1734,70 @@ def tg_get_cfproxy():
 
 def tg_set_cfproxy(on):
     update_config({"tg_cfproxy": bool(on)})
+
+
+def tg_get_h2_media():
+    return bool(load_config().get("tg_h2_media", True))
+
+
+def tg_set_h2_media(on):
+    update_config({"tg_h2_media": bool(on)})
+
+
+def tg_get_cfproxy_domains():
+    raw = load_config().get("tg_cfproxy_domains")
+    return [x.strip() for x in raw if isinstance(x, str) and x.strip()] if isinstance(raw, list) else []
+
+
+def tg_set_cfproxy_domains(raw):
+    from tgproxy.config import coerce_domain_list
+    domains = coerce_domain_list(raw)
+    update_config({"tg_cfproxy_domains": domains})
+    return domains
+
+
+def tg_get_cfproxy_workers():
+    raw = load_config().get("tg_cfproxy_workers")
+    return [x.strip() for x in raw if isinstance(x, str) and x.strip()] if isinstance(raw, list) else []
+
+
+def tg_set_cfproxy_workers(raw):
+    from tgproxy.config import coerce_domain_list
+    domains = coerce_domain_list(raw)
+    update_config({"tg_cfproxy_workers": domains})
+    return domains
+
+
+def tg_get_dc_ip():
+    raw = load_config().get("tg_dc_ip")
+    if isinstance(raw, list) and all(isinstance(x, str) for x in raw) and raw:
+        return list(raw)
+    return list(TG_DEFAULT_DC_IP)
+
+
+def tg_set_dc_ip(raw):
+    from tgproxy.config import parse_dc_ip_list
+    items = [s.strip() for s in (raw.replace(",", " ").replace(";", " ").split()
+                                 if isinstance(raw, str) else raw) if str(s).strip()]
+    if not items:
+        items = list(TG_DEFAULT_DC_IP)
+    parse_dc_ip_list(items)
+    update_config({"tg_dc_ip": items})
+    return items
+
+
+def _format_tg_start_error(exc):
+    """Понятная русская диагностика ошибок bind сокета (из Flowseal/tg-ws-proxy)."""
+    if isinstance(exc, OSError):
+        winerr = getattr(exc, "winerror", None)
+        err = getattr(exc, "errno", None)
+        if winerr == 10048 or err in (98, 48):
+            return f"Порт {tg_get_port()} уже занят другим процессом — укажите свободный порт."
+        if winerr == 10013 or err == 13:
+            return f"Нет прав на открытие порта {tg_get_port()} (занят системой/Hyper-V) — выберите другой порт."
+        if winerr in (10014, 10049) or err in (99, 14):
+            return "Не удалось привязать адрес 127.0.0.1 — проверьте сетевой стек (netsh winsock reset)."
+    return repr(exc)
 
 
 def tg_regenerate_secret():
@@ -1671,14 +1929,20 @@ def _tg_proxy_start_locked():
     _tg_error = ""
     _setup_proxy_logging()
     from tgproxy.tg_ws_proxy import _run
-    from tgproxy.config import proxy_config
+    from tgproxy.config import proxy_config, parse_dc_ip_list
+    cfg = load_config()
     proxy_config.host = TG_DEFAULT_HOST
     proxy_config.port = tg_get_port()
     proxy_config.secret = tg_get_secret()
-    # Запасной путь через публичные Cloudflare-воркеры (CF proxy). Их общий пул
-    # часто отдаёт HTTP 429 (rate limit) и вызывает кратковременные обрывы. Если
-    # прямые соединения к DC работают, фолбэк лучше отключить (тумблер в UI).
-    proxy_config.fallback_cfproxy = bool(load_config().get("tg_cfproxy", True))
+    # Полная синхронизация параметров tg-ws-proxy v1.12.0 из конфига приложения.
+    proxy_config.fallback_cfproxy = bool(cfg.get("tg_cfproxy", True))
+    proxy_config.cfproxy_h2_media = bool(cfg.get("tg_h2_media", True))
+    proxy_config.cfproxy_user_domains = tg_get_cfproxy_domains()
+    proxy_config.cfproxy_worker_domains = tg_get_cfproxy_workers()
+    try:
+        proxy_config.dc_redirects = parse_dc_ip_list(tg_get_dc_ip())
+    except ValueError:
+        proxy_config.dc_redirects = parse_dc_ip_list(TG_DEFAULT_DC_IP)
     loop = asyncio.new_event_loop()
     ev = asyncio.Event()
     pair = (loop, ev)
@@ -1692,7 +1956,7 @@ def _tg_proxy_start_locked():
                 asyncio.set_event_loop(loop)
                 async_runner.run(_run(stop_event=ev))
         except Exception as exc:
-            _tg_error = repr(exc)
+            _tg_error = _format_tg_start_error(exc)
         finally:
             from tgproxy.config import _refresh_stop
             _refresh_stop.set()

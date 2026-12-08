@@ -27,6 +27,8 @@ def build_diag_page(app):
         side="left", padx=4)
     app._btn(box2, "⚠ Остановить все winws", app.on_stop_all_winws,
              width=210).pack(side="left", padx=4)
+    app._btn(box2, "🧹 Кэш Discord", app.on_clear_discord_cache,
+             width=155).pack(side="left", padx=4)
     app._btn(box2, "Сохранить отчёт", app.on_support_bundle, width=170).pack(
         side="left", padx=4)
 
