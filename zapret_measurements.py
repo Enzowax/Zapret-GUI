@@ -57,13 +57,13 @@ async def _verify_http_response(reader, writer, host, deadline):
         buf.extend(chunk)
         header_end = buf.find(b"\r\n\r\n")
 
-    if not buf.startswith(b"HTTP/"):
-        raise OSError("Invalid or empty HTTP response")
     if header_end == -1:
-        return
+        raise OSError("Incomplete HTTP response headers")
 
     headers = bytes(buf[:header_end])
     st_match = _STATUS_RE.match(headers)
+    if not st_match:
+        raise OSError("Invalid HTTP status line")
     if st_match:
         code = int(st_match.group(1))
         if 100 <= code < 200 or code in (204, 304):
@@ -89,6 +89,8 @@ async def _verify_http_response(reader, writer, host, deadline):
             raise TimeoutError("HTTP body stalled (possible DPI throttle)")
         chunk = await asyncio.wait_for(reader.read(min(8192, target - body_read)), rem)
         if not chunk:
+            if cl_match and not is_chunked:
+                raise OSError("HTTP response ended before the expected body bytes")
             break
         body_read += len(chunk)
         if is_chunked:

@@ -164,6 +164,25 @@ def test_http_probe_detects_post_handshake_dpi_stall_and_accepts_short_404(monke
     assert res_empty.error == "OSError"
 
 
+@pytest.mark.parametrize("response", [
+    b"HTTP/1.1 200 OK\r\nContent-Length: 100",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort",
+])
+def test_http_probe_rejects_truncated_response(response):
+    async def drain():
+        pass
+
+    async def verify():
+        reader = asyncio.StreamReader()
+        reader.feed_data(response)
+        reader.feed_eof()
+        writer = SimpleNamespace(write=lambda _: None, drain=drain)
+        await measurements._verify_http_response(reader, writer, "discord.com", float("inf"))
+
+    with pytest.raises(OSError):
+        asyncio.run(verify())
+
+
 def test_destroyed_widgets_do_not_crash_callbacks():
     ui = _load_ui()
 
